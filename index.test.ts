@@ -3,7 +3,7 @@ import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import background from "./background.ts";
+import background from "./index.ts";
 
 test("pi-background-cancel stops a running job of this session and refuses another session's", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));

@@ -14,7 +14,7 @@
   },
   "pi": {
     "extensions": [
-      "./background.ts"
+      "./index.ts"
     ]
   },
   "scripts": {
