@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -43,6 +43,83 @@ test("wakeAfter wakes the agent once with the latest output while the job runs, 
     assert.notEqual(quick.details.jobId, message.details.jobId);
     await tools["pi-background-cancel"].execute("t", { jobId: slow.details.jobId }, undefined, undefined, ctx);
     await assert.rejects(tools["pi-background"].execute("t", { command: "true", wakeAfter: 0 }, undefined, undefined, ctx), /Invalid timeout/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+const jobs = () => (globalThis as any)[Symbol.for("pi-background.process-state")].jobs;
+const settled = async (jobId: string) => { const job = jobs().get(jobId); while (job?.status === "running") await new Promise((resolve) => setTimeout(resolve, 10)); return job; };
+const load = (sendMessage: (...args: any[]) => void) => {
+  const tools: Record<string, any> = {}, handlers: Record<string, any> = {};
+  background({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerMessageRenderer: () => {}, registerShortcut: () => {}, registerCommand: () => {}, on: (name: string, handler: any) => { handlers[name] = handler; }, sendMessage } as any);
+  return { tools, handlers };
+};
+
+test("a job gets this session's PI_* variables only, and its log directory ignores itself in git", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  const stale = { PI_SESSION_FILE: process.env.PI_SESSION_FILE, PI_MODEL: process.env.PI_MODEL };
+  process.env.PI_SESSION_FILE = "/stale/session.jsonl";
+  process.env.PI_MODEL = "stale-model";
+  try {
+    const { tools } = load(() => {});
+    const ctx = { cwd, sessionManager: { getSessionId: () => "env", getSessionFile: () => undefined } } as any;
+    const started = await tools["pi-background"].execute("t", { command: 'echo "$PI_SESSION_ID ${PI_SESSION_FILE-unset} ${PI_MODEL-unset}"', notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
+    assert.equal((await settled(started.details.jobId)).output.trim(), "env unset unset");
+    assert.equal(await readFile(join(cwd, ".pi/tasks/.gitignore"), "utf8"), "*\n");
+  } finally {
+    for (const [key, value] of Object.entries(stale)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("cancel sends SIGTERM first and SIGKILL only to a job that ignores it", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools } = load(() => {});
+    const ctx = { cwd, sessionManager: { getSessionId: () => "term", getSessionFile: () => undefined } } as any;
+    const run = async (command: string) => {
+      const { details } = await tools["pi-background"].execute("t", { command }, undefined, undefined, ctx);
+      while (!jobs().get(details.jobId).capture.includes("ready")) await new Promise((resolve) => setTimeout(resolve, 10));
+      const started = Date.now();
+      await tools["pi-background-cancel"].execute("t", { jobId: details.jobId }, undefined, undefined, ctx);
+      return { job: await settled(details.jobId), elapsed: Date.now() - started };
+    };
+    const graceful = await run("trap 'echo cleaned up; exit 0' TERM; echo ready; while :; do sleep 0.05; done");
+    assert.equal(graceful.job.status, "cancelled");
+    assert.match(graceful.job.output, /cleaned up/);
+    const stubborn = await run("trap '' TERM; echo ready; sleep 30");
+    assert.equal(stubborn.job.status, "cancelled");
+    assert.ok(stubborn.elapsed >= 1900 && stubborn.elapsed < 5000, `killed after ${stubborn.elapsed}ms`);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("pruning keeps a finished job whose completion was not delivered, deletes pruned logs, and a failed wake is not thrown", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    jobs().clear();
+    const { tools, handlers } = load(() => { throw new Error("session gone"); });
+    const ctx = (id: string) => ({ cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => id, getSessionFile: () => undefined } }) as any;
+    handlers.session_start({}, ctx("active"));
+    // Another session's completion waits for that session.
+    const waiting = await tools["pi-background"].execute("t", { command: "true" }, undefined, undefined, ctx("other"));
+    await settled(waiting.details.jobId);
+    // sendMessage throws from the wake timer: the test fails on an uncaught exception.
+    const woken = await tools["pi-background"].execute("t", { command: "sleep 0.5", wakeAfter: 0.1, notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx("active"));
+    await settled(woken.details.jobId);
+    const quiet = { notifyOnCompletion: false, triggerOnCompletion: false };
+    const first = await tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx("active"));
+    const firstLog = jobs().get(first.details.jobId).logPath;
+    await settled(first.details.jobId);
+    const rest = await Promise.all(Array.from({ length: 100 }, () => tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx("active"))));
+    for (const { details } of rest) await settled(details.jobId);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(jobs().has(waiting.details.jobId));
+    assert.ok(!jobs().has(first.details.jobId));
+    await assert.rejects(access(firstLog));
+    assert.equal(jobs().size, 100);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

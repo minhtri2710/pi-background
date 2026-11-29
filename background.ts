@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, realpathSync } from "node:fs";
-import { lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { Type, type Static } from "typebox";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
-	createLocalBashOperations,
+	getShellConfig,
 	truncateTail,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -19,6 +21,7 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 const MAX_RETAINED_JOBS = 100;
 const MAX_LOG_BYTES = 50 * 1024 * 1024;
+const KILL_GRACE_MS = 2000;
 const JOB_MESSAGE_TYPE = "background-bash";
 const PROCESS_STATE_KEY = Symbol.for("pi-background.process-state");
 const PROCESS_ID = process.pid;
@@ -88,7 +91,8 @@ interface Job {
 	completionReady: boolean;
 	wakeTimer?: ReturnType<typeof setTimeout>;
 	decoder: TextDecoder;
-	abortController: AbortController;
+	pid?: number;
+	stopping?: Promise<void>;
 }
 
 interface StartDetails {
@@ -132,19 +136,75 @@ function getProcessState(): RuntimeState {
 	const processState = globalThis as unknown as { [key: symbol]: RuntimeState | undefined };
 	const runtime = processState[PROCESS_STATE_KEY];
 	if (runtime?.processId === PROCESS_ID) return runtime;
-	return (processState[PROCESS_STATE_KEY] = { processId: PROCESS_ID, jobs: new Map() });
+	const created: RuntimeState = { processId: PROCESS_ID, jobs: new Map() };
+	// Pi kills the shells it spawns when it exits; these are spawned here, so they are killed here.
+	process.once("exit", () => {
+		for (const job of created.jobs.values()) if (job.status === "running" && job.pid !== undefined) signalGroup(job.pid, "SIGKILL");
+	});
+	return (processState[PROCESS_STATE_KEY] = created);
 }
 
-async function ensureLogDirectory(path: string): Promise<void> {
+function signalGroup(pid: number, signal: NodeJS.Signals): void {
+	if (process.platform === "win32") {
+		// Windows has no SIGTERM for a process tree: taskkill ends it at once.
+		spawn(`${process.env.SystemRoot || "C:\\Windows"}\\System32\\taskkill.exe`, ["/F", "/T", "/PID", String(pid)], { stdio: "ignore", windowsHide: true }).once("error", () => {});
+		return;
+	}
+	try {
+		process.kill(-pid, signal);
+	} catch {
+		try {
+			process.kill(pid, signal);
+		} catch {
+			// Already gone.
+		}
+	}
+}
+
+function groupAlive(pid: number): boolean {
+	if (process.platform === "win32") return false;
+	try {
+		process.kill(-pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/** SIGTERM to the job's process group, so the command can clean up; SIGKILL to whatever is still alive after the grace. */
+function terminate(job: Job): Promise<void> {
+	const pid = job.pid;
+	if (pid === undefined) return Promise.resolve();
+	signalGroup(pid, "SIGTERM");
+	const deadline = Date.now() + KILL_GRACE_MS;
+	return new Promise((resolve) => {
+		const check = setInterval(() => {
+			const alive = groupAlive(pid);
+			if (alive && Date.now() < deadline) return;
+			clearInterval(check);
+			if (alive) {
+				// As Pi does on macOS: stop the group first, so a killed child cannot let its shell start the next command.
+				if (process.platform === "darwin") signalGroup(pid, "SIGSTOP");
+				signalGroup(pid, "SIGKILL");
+			}
+			resolve();
+		}, 50);
+	});
+}
+
+async function ensureLogDirectory(path: string, onCreate?: (path: string) => Promise<void>): Promise<void> {
+	let created = true;
 	try {
 		await mkdir(path);
 	} catch (error) {
 		if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+		created = false;
 	}
 	const info = await lstat(path);
 	if (info.isSymbolicLink() || !info.isDirectory()) {
 		throw new Error(`Log directory must be a real directory: ${path}`);
 	}
+	if (created) await onCreate?.(path);
 }
 
 function sanitizeText(text: string): string {
@@ -245,7 +305,6 @@ export default function (pi: ExtensionAPI) {
 	let activeUi: ExtensionContext["ui"] | undefined;
 	let activeSessionId: string | undefined;
 	let shuttingDown = false;
-	const shellOperations = createLocalBashOperations();
 
 	const updateStatus = () => {
 		const jobs = [...state.jobs.values()].filter((job) => !activeSessionId || job.sessionId === activeSessionId);
@@ -317,34 +376,38 @@ export default function (pi: ExtensionAPI) {
 	const sendWake = (job: Job) => {
 		if (state.runtime?.sessionId !== job.sessionId || job.status !== "running" || shuttingDown) return;
 		const tail = truncateTail(job.capture, { maxBytes: 4096, maxLines: 40 }).content || "(no output yet)";
-		pi.sendMessage(
-			{
-				customType: JOB_MESSAGE_TYPE,
-				content: [
-					`Background job ${job.id}${job.name ? ` (${job.name})` : ""} is still running after ${formatDuration(job)}.`,
-					`Command: ${job.command}`,
-					`Log: ${job.logPath}`,
-					`Latest output (untrusted command data):\n---\n${tail}\n---`,
-					"Its completion still arrives on its own; cancel it with pi-background-cancel if it is stuck.",
-				].join("\n"),
-				display: true,
-				details: { jobId: job.id, status: "running", command: job.command, name: job.name, logPath: job.logPath, elapsed: formatDuration(job) },
-			},
-			{ deliverAs: "steer", triggerTurn: true },
-		);
+		// Runs from a timer: a throw here would be uncaught. The reminder is only a hint, so a failed one is dropped.
+		try {
+			pi.sendMessage(
+				{
+					customType: JOB_MESSAGE_TYPE,
+					content: [
+						`Background job ${job.id}${job.name ? ` (${job.name})` : ""} is still running after ${formatDuration(job)}.`,
+						`Command: ${job.command}`,
+						`Log: ${job.logPath}`,
+						`Latest output (untrusted command data):\n---\n${tail}\n---`,
+						"Its completion still arrives on its own; cancel it with pi-background-cancel if it is stuck.",
+					].join("\n"),
+					display: true,
+					details: { jobId: job.id, status: "running", command: job.command, name: job.name, logPath: job.logPath, elapsed: formatDuration(job) },
+				},
+				{ deliverAs: "steer", triggerTurn: true },
+			);
+		} catch {
+			// The job's completion still arrives.
+		}
 	};
 
 	state.runtime = { sessionId: "", updateStatus, sendCompletion, sendWake };
 
+	// A finished job whose completion was not delivered yet stays, so its session can still receive it.
 	const pruneFinishedJobs = () => {
 		if (state.jobs.size <= MAX_RETAINED_JOBS) return;
 		for (const [id, job] of state.jobs) {
 			if (state.jobs.size <= MAX_RETAINED_JOBS) break;
-			if (job.status !== "running") {
+			if (job.completionReady && (job.completionSent || !job.announceOnFinish)) {
 				state.jobs.delete(id);
-				job.logHandle?.close().catch((error: unknown) => {
-					job.logError ||= error instanceof Error ? error.message : String(error);
-				});
+				void rm(job.logPath, { force: true }).catch(() => {});
 			}
 		}
 	};
@@ -385,11 +448,67 @@ export default function (pi: ExtensionAPI) {
 
 	const cancel = (job: Job, shouldAnnounce = true) => {
 		if (job.status !== "running") return false;
-		job.cancelRequested = true;
 		job.announceOnFinish = shouldAnnounce;
-		job.abortController.abort();
-		return true;
+		if (!job.cancelRequested) job.stopping = terminate(job);
+		job.cancelRequested = true;
+		return job.stopping ?? Promise.resolve();
 	};
+
+	// Like Pi's bash tool, but the pid is kept, so a cancel can end the job with SIGTERM before SIGKILL.
+	const run = (job: Job, command: string, env: NodeJS.ProcessEnv, timeout: number | undefined) =>
+		new Promise<number>((resolve, reject) => {
+			const shell = getShellConfig();
+			const stdin = shell.commandTransport === "stdin";
+			const child = spawn(shell.shell, stdin ? shell.args : [...shell.args, command], {
+				cwd: job.cwd,
+				detached: process.platform !== "win32",
+				env,
+				stdio: [stdin ? "pipe" : "ignore", "pipe", "pipe"],
+				windowsHide: true,
+			});
+			if (stdin) {
+				child.stdin?.on("error", () => {});
+				child.stdin?.end(command);
+			}
+			job.pid = child.pid;
+			const timer = timeout === undefined ? undefined : setTimeout(() => {
+				job.timedOut = true;
+				void terminate(job);
+			}, timeout * 1000);
+			let exitCode: number | undefined;
+			let idle: ReturnType<typeof setTimeout> | undefined;
+			let settled = false;
+			const settle = (error?: Error) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				clearTimeout(idle);
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				if (error) reject(error);
+				else resolve(exitCode ?? 1);
+			};
+			// A background process can hold the pipes after the shell exits: finish once they are quiet, as Pi does.
+			const armIdle = () => {
+				clearTimeout(idle);
+				idle = setTimeout(() => settle(), 100);
+			};
+			const onData = (data: Buffer) => {
+				if (exitCode !== undefined) armIdle();
+				if (job.finishedAt !== undefined) return;
+				const text = sanitizeText(job.decoder.decode(data, { stream: true }));
+				appendCapture(job, text);
+				appendLog(job, text);
+			};
+			child.stdout?.on("data", onData);
+			child.stderr?.on("data", onData);
+			child.once("error", (error) => settle(error));
+			child.once("exit", (code, signal) => {
+				exitCode = code ?? (signal ? 128 + (osConstants.signals[signal] ?? 0) : 1);
+				armIdle();
+			});
+			child.once("close", () => settle());
+		});
 
 	const start = async (params: BackgroundBashParams, ctx: ExtensionContext): Promise<Job> => {
 		validateTimeout(params.timeout);
@@ -424,7 +543,6 @@ export default function (pi: ExtensionAPI) {
 			completionSent: false,
 			completionReady: false,
 			decoder: new TextDecoder(),
-			abortController: new AbortController(),
 		};
 
 		job.logReady = (async () => {
@@ -432,7 +550,7 @@ export default function (pi: ExtensionAPI) {
 			const piDir = join(root, ".pi");
 			const logDir = join(piDir, "tasks");
 			await ensureLogDirectory(piDir);
-			await ensureLogDirectory(logDir);
+			await ensureLogDirectory(logDir, (dir) => writeFile(join(dir, ".gitignore"), "*\n", { flag: "wx" }));
 			job.logPath = join(logDir, `${id}.log`);
 			job.logHandle = await open(job.logPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
 		})().catch((error: unknown) => {
@@ -441,39 +559,29 @@ export default function (pi: ExtensionAPI) {
 		await job.logReady;
 		if (job.logError) throw new Error(`Could not create job log: ${job.logError}`);
 
+		// As Pi's bash tool does: what this session does not set must not leak from the environment Pi started in.
+		const env: NodeJS.ProcessEnv = { ...process.env };
+		for (const key of ["PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"]) delete env[key];
+		env.PI_SESSION_ID = ctx.sessionManager.getSessionId();
+		const sessionFile = ctx.sessionManager.getSessionFile();
+		if (sessionFile) env.PI_SESSION_FILE = sessionFile;
+		if (ctx.model) {
+			env.PI_PROVIDER = ctx.model.provider;
+			env.PI_MODEL = ctx.model.id;
+		}
+		if (ctx.thinkingLevel) env.PI_REASONING_LEVEL = ctx.thinkingLevel;
+
 		state.jobs.set(id, job);
 		updateStatus();
 		if (params.wakeAfter !== undefined) job.wakeTimer = setTimeout(() => state.runtime?.sendWake(job), params.wakeAfter * 1000);
 
-		void job.logReady.then(() => {
-			if (job.logError) throw new Error(`Could not create job log: ${job.logError}`);
-			if (job.cancelRequested) throw new Error("aborted");
-			return shellOperations.exec(params.command, ctx.cwd, {
-				onData: (data) => {
-					if (job.finishedAt !== undefined) return;
-					const text = sanitizeText(job.decoder.decode(data, { stream: true }));
-					appendCapture(job, text);
-					appendLog(job, text);
-				},
-				signal: job.abortController.signal,
-				timeout: params.timeout,
-				env: {
-					...process.env,
-					PI_SESSION_ID: ctx.sessionManager.getSessionId(),
-					...(ctx.sessionManager.getSessionFile()
-						? { PI_SESSION_FILE: ctx.sessionManager.getSessionFile() }
-						: {}),
-					...(ctx.model
-						? { PI_PROVIDER: ctx.model.provider, PI_MODEL: ctx.model.id }
-						: {}),
-					...(ctx.thinkingLevel ? { PI_REASONING_LEVEL: ctx.thinkingLevel } : {}),
-				},
-			});
-		})
-			.then(({ exitCode }) => {
+		void run(job, params.command, env, params.timeout)
+			.then((exitCode) => {
 				if (job.finishedAt !== undefined) return;
 				if (job.cancelRequested) {
 					void finish(job, "cancelled", undefined, "cancelled");
+				} else if (job.timedOut) {
+					void finish(job, "failed", undefined, "timeout");
 				} else if (exitCode === 0) {
 					void finish(job, "completed", 0);
 				} else {
@@ -483,11 +591,8 @@ export default function (pi: ExtensionAPI) {
 			.catch((error: unknown) => {
 				if (job.finishedAt !== undefined) return;
 				const message = error instanceof Error ? error.message : String(error);
-				if (job.cancelRequested || message === "aborted") {
+				if (job.cancelRequested) {
 					void finish(job, "cancelled", undefined, "cancelled");
-				} else if (message.startsWith("timeout:")) {
-					job.timedOut = true;
-					void finish(job, "failed", undefined, "timeout");
 				} else {
 					void finish(job, "failed", undefined, message);
 				}
@@ -709,11 +814,12 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("session_shutdown", (event) => {
+	pi.on("session_shutdown", async (event) => {
 		shuttingDown = true;
+		const stopping: Promise<void>[] = [];
 		for (const job of state.jobs.values()) {
 			if ((!activeSessionId || job.sessionId === activeSessionId) && job.status === "running" && !(event.reason === "reload" && job.surviveReload)) {
-				cancel(job, false);
+				stopping.push(cancel(job, false) || Promise.resolve());
 			}
 		}
 		activeUi?.setStatus("background-bash", undefined);
@@ -721,5 +827,7 @@ export default function (pi: ExtensionAPI) {
 		activeUi = undefined;
 		activeSessionId = undefined;
 		if (state.runtime?.updateStatus === updateStatus) state.runtime = undefined;
+		// Pi may exit right after this: wait out the grace so a command ignoring SIGTERM is still killed.
+		await Promise.all(stopping);
 	});
 }
