@@ -1,0 +1,23 @@
+# pi-background
+
+Background shell jobs for Pi. Starts long-running commands without blocking the agent, saves output to `.pi/tasks/<job-id>.log`, and delivers completion notices or an optional mid-run wake.
+
+## Install
+
+```sh
+pi install ~/Work/pi-extension/pi-background
+```
+
+## Tools and controls
+
+- `pi-background`: starts a shell command in its own process group and returns its job id immediately. Supports `name`, `description`, `timeout` (`0.1` to `2147483.647` seconds), `wakeAfter` (wakes the agent once with the latest 4 KB / 40 lines if still running), `notifyOnCompletion` (default `true`), `triggerOnCompletion` (default `true`), and `surviveReload` (default `false`).
+- `pi-background-cancel`: cancels a running job belonging to the current session by sending `SIGTERM` to its process group, then `SIGKILL` after a 2-second grace period (`SIGSTOP` then `SIGKILL` on macOS).
+- `/bg`, `ctrl+shift+j`, `ctrl+shift+k`: open an interactive pane showing this session's jobs, live output tail, scrolling (`PageUp`/`PageDown`, `Shift+Up`/`Shift+Down`, `G`/`End`), and cancel (`x`). While any job runs, the status bar displays `bg N running · /bg`.
+
+## Storage and safety
+
+- Logs are written with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`) inside `<cwd>/.pi/tasks/` (with an automatic `*` `.gitignore`), capped at 50 MiB per log; retained jobs in memory are capped at 100 (finished jobs with undelivered completions are kept until delivered). Starting a job prunes week-old `bg-*.log` files left behind in `.pi/tasks/`.
+- Each job receives only the current session's `PI_*` environment variables (`PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, `PI_REASONING_LEVEL`) and inherits the rest of Pi's process environment, matching Pi's `bash` tool.
+- Command output is treated as untrusted data and sanitized of control/format characters; running jobs are killed when Pi exits (and on `/reload` unless `surviveReload: true`).
+
+Run checks with `npm run typecheck && npm test`.

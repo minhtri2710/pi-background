@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants, realpathSync } from "node:fs";
+import { constants as fsConstants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { constants as osConstants } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { Type, type Static } from "typebox";
 import {
 	DEFAULT_MAX_BYTES,
@@ -290,7 +290,7 @@ function appendLog(job: Job, text: string): void {
 }
 
 function previewCommand(command: string, maxLength = 96): string {
-	const preview = command.replace(/\s+/g, " ").trim();
+	const preview = sanitizeText(command).replace(/\s+/g, " ").trim();
 	return preview.length > maxLength ? `${preview.slice(0, maxLength - 3)}...` : preview;
 }
 
@@ -453,9 +453,9 @@ export default function (pi: ExtensionAPI) {
 	const cancel = (job: Job, shouldAnnounce = true) => {
 		if (job.status !== "running") return false;
 		job.announceOnFinish = shouldAnnounce;
-		if (!job.cancelRequested) job.stopping = terminate(job);
+		job.stopping ??= terminate(job);
 		job.cancelRequested = true;
-		return job.stopping ?? Promise.resolve();
+		return job.stopping;
 	};
 
 	// Like Pi's bash tool, but the pid is kept, so a cancel can end the job with SIGTERM before SIGKILL.
@@ -477,7 +477,7 @@ export default function (pi: ExtensionAPI) {
 			job.pid = child.pid;
 			const timer = timeout === undefined ? undefined : setTimeout(() => {
 				job.timedOut = true;
-				void terminate(job);
+				void (job.stopping ??= terminate(job));
 			}, timeout * 1000);
 			let exitCode: number | undefined;
 			let idle: ReturnType<typeof setTimeout> | undefined;
@@ -518,7 +518,7 @@ export default function (pi: ExtensionAPI) {
 		validateTimeout(params.timeout);
 		validateTimeout(params.wakeAfter);
 		const id = `bg-${randomUUID()}`;
-		const canonicalCwd = realpathSync(ctx.cwd);
+		const canonicalCwd = await realpath(ctx.cwd);
 		const logPath = join(canonicalCwd, ".pi", "tasks", `${id}.log`);
 		const job: Job = {
 			id,
@@ -550,8 +550,7 @@ export default function (pi: ExtensionAPI) {
 		};
 
 		job.logReady = (async () => {
-			const root = await realpath(ctx.cwd);
-			const piDir = join(root, ".pi");
+			const piDir = join(canonicalCwd, ".pi");
 			const logDir = join(piDir, "tasks");
 			await ensureLogDirectory(piDir);
 			await ensureLogDirectory(logDir, (dir) => writeFile(join(dir, ".gitignore"), "*\n", { flag: "wx" }));
@@ -745,7 +744,7 @@ export default function (pi: ExtensionAPI) {
 						const rule = (title = "") =>
 							border(`├${title ? `─ ${title} ` : ""}${"─".repeat(Math.max(0, inner + 2 - (title ? visibleWidth(title) + 3 : 0)))}┤`);
 						const running = list.filter((item) => item.status === "running").length;
-						const title = `Background jobs · ${running} running · ${list.length} total`;
+						const title = truncateToWidth(`Background jobs · ${running} running · ${list.length} total`, Math.max(1, inner - 1), "…");
 						const lines = [border(`╭─ ${title} ${"─".repeat(Math.max(0, inner - visibleWidth(title) - 1))}╮`)];
 						if (!job) {
 							lines.push(row(theme.fg("dim", "No background jobs.")));
@@ -767,7 +766,7 @@ export default function (pi: ExtensionAPI) {
 							const hintFor = (position: string) => wrapTextWithAnsi(theme.fg("dim", `${position}j/k job · ${keys("tui.select.pageUp")}/${keys("tui.select.pageDown")} scroll · G end · ${job.status === "running" ? "x cancel · " : ""}${keys("tui.select.cancel")} close`), inner);
 							// The pane grows with output up to the terminal limit instead of padding a fixed height; the room is
 							// sized with the longest position prefix, so the hint's final wrap never overflows it.
-							const outputHeight = Math.max(3, Math.min(outputLines.length, height - lines.length - 3 - hintFor(`↑${outputLines.length} lines · `).length));
+							const outputHeight = Math.max(3, Math.min(outputLines.length, height - lines.length - 3 - Number(job.outputTruncated || job.logTruncated) - hintFor(`↑${outputLines.length} lines · `).length));
 							const view = tailWindow(outputLines, outputHeight, scroll);
 							scroll = view.scroll;
 							const hint = hintFor(scroll > 0 ? `↑${scroll} lines · ` : job.status === "running" ? "following · " : "");
