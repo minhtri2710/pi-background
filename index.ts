@@ -13,7 +13,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Text, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Box, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { tailWindow, terminalLines } from "./job-output-preview.ts";
 
 const MAX_CAPTURE_BYTES = DEFAULT_MAX_BYTES * 2;
@@ -762,15 +762,19 @@ export default function (pi: ExtensionAPI) {
 							lines.push(row(theme.fg("dim", `$ ${previewCommand(job.command, inner)}`)));
 							const output = job.status === "running" ? job.capture : job.output;
 							const outputLines = terminalLines(output, inner);
-							// The pane grows with output up to the terminal limit instead of padding a fixed height.
-							const outputHeight = Math.max(3, Math.min(outputLines.length, height - lines.length - 4));
+							// Configurable keys come from the user's keybindings; the hint wraps so a narrow pane keeps every key.
+							const keys = (id: Parameters<typeof keybindings.getKeys>[0]) => keybindings.getKeys(id).join("/");
+							const hintFor = (position: string) => wrapTextWithAnsi(theme.fg("dim", `${position}j/k job · ${keys("tui.select.pageUp")}/${keys("tui.select.pageDown")} scroll · G end · ${job.status === "running" ? "x cancel · " : ""}${keys("tui.select.cancel")} close`), inner);
+							// The pane grows with output up to the terminal limit instead of padding a fixed height; the room is
+							// sized with the longest position prefix, so the hint's final wrap never overflows it.
+							const outputHeight = Math.max(3, Math.min(outputLines.length, height - lines.length - 3 - hintFor(`↑${outputLines.length} lines · `).length));
 							const view = tailWindow(outputLines, outputHeight, scroll);
 							scroll = view.scroll;
+							const hint = hintFor(scroll > 0 ? `↑${scroll} lines · ` : job.status === "running" ? "following · " : "");
 							const body = view.lines.length > 0 ? view.lines : [theme.fg("dim", "(no output yet)")];
 							for (let index = 0; index < outputHeight; index++) lines.push(row(body[index] ?? ""));
-							const position = scroll > 0 ? `↑${scroll} lines · ` : job.status === "running" ? "following · " : "";
 							lines.push(rule());
-							lines.push(row(theme.fg("dim", `${position}j/k job · PgUp/PgDn · G end · ${job.status === "running" ? "x cancel · " : ""}esc`)));
+							for (const line of hint) lines.push(row(line));
 							if (job.outputTruncated || job.logTruncated) lines.push(row(theme.fg("warning", `Pane shows the latest 50KB; full log: ${job.logPath}`)));
 						}
 						lines.push(border(`╰${"─".repeat(inner + 2)}╯`));
