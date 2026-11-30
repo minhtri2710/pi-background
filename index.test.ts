@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -91,6 +91,28 @@ test("cancel sends SIGTERM first and SIGKILL only to a job that ignores it", asy
     const stubborn = await run("trap '' TERM; echo ready; sleep 30");
     assert.equal(stubborn.job.status, "cancelled");
     assert.ok(stubborn.elapsed >= 1900 && stubborn.elapsed < 5000, `killed after ${stubborn.elapsed}ms`);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("starting a job removes week-old job logs an exited Pi left, and nothing else", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const dir = join(cwd, ".pi/tasks"), old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    const stale = join(dir, "bg-00000000-0000-4000-8000-000000000000.log"), recent = join(dir, "bg-11111111-1111-4111-8111-111111111111.log"), other = join(dir, "notes.log");
+    await mkdir(dir, { recursive: true });
+    for (const path of [stale, recent, other]) await writeFile(path, "x");
+    await utimes(stale, old, old);
+    await utimes(other, old, old);
+    const { tools } = load(() => {});
+    const ctx = { cwd, sessionManager: { getSessionId: () => "prune", getSessionFile: () => undefined } } as any;
+    const started = await tools["pi-background"].execute("t", { command: "printf 'a\\342\\200\\213b\\001c'", notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
+    // Output keeps its text and loses format and control characters.
+    assert.equal((await settled(started.details.jobId)).output.trim(), "abc");
+    await assert.rejects(access(stale));
+    await access(recent);
+    await access(other);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

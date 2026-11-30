@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, realpathSync } from "node:fs";
-import { lstat, mkdir, open, realpath, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
@@ -22,6 +22,7 @@ const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 const MAX_RETAINED_JOBS = 100;
 const MAX_LOG_BYTES = 50 * 1024 * 1024;
 const KILL_GRACE_MS = 2000;
+const LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const JOB_MESSAGE_TYPE = "background-bash";
 const PROCESS_STATE_KEY = Symbol.for("pi-background.process-state");
 const PROCESS_ID = process.pid;
@@ -207,16 +208,23 @@ async function ensureLogDirectory(path: string, onCreate?: (path: string) => Pro
 	if (created) await onCreate?.(path);
 }
 
+// Drops lone surrogates, format characters and control characters other than tab, newline and carriage return.
 function sanitizeText(text: string): string {
-	return Array.from(text)
-		.filter((character) => {
-			const codePoint = character.codePointAt(0);
-			if (codePoint === undefined || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return false;
-			if (codePoint === 0x09 || codePoint === 0x0a || codePoint === 0x0d) return true;
-			if (codePoint <= 0x1f || codePoint === 0x7f) return false;
-			return !/\p{Cf}/u.test(character);
-		})
-		.join("");
+	return text.replace(/[\p{Cs}\p{Cf}\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, "");
+}
+
+/**
+ * Removes job logs in `dir` last written over a week ago: a Pi that exited left them, and nothing else ever deletes them.
+ * shortcut: age stands for "its Pi is gone", so a job of another running Pi that wrote nothing for a week loses its log file's name; track owners if such jobs appear.
+ */
+async function pruneOldLogs(dir: string, keep: ReadonlySet<string>): Promise<void> {
+	const cutoff = Date.now() - LOG_RETENTION_MS;
+	for (const name of await readdir(dir)) {
+		const path = join(dir, name);
+		if (!/^bg-[0-9a-f-]{36}\.log$/.test(name) || keep.has(path)) continue;
+		const info = await lstat(path).catch(() => undefined);
+		if (info?.isFile() && info.mtimeMs < cutoff) await rm(path, { force: true });
+	}
 }
 
 function sanitizeLabel(value: string | undefined): string | undefined {
@@ -551,6 +559,8 @@ export default function (pi: ExtensionAPI) {
 			const logDir = join(piDir, "tasks");
 			await ensureLogDirectory(piDir);
 			await ensureLogDirectory(logDir, (dir) => writeFile(join(dir, ".gitignore"), "*\n", { flag: "wx" }));
+			// Best effort: a log that cannot be removed never stops a job from starting.
+			await pruneOldLogs(logDir, new Set([...state.jobs.values()].map((item) => item.logPath))).catch(() => {});
 			job.logPath = join(logDir, `${id}.log`);
 			job.logHandle = await open(job.logPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
 		})().catch((error: unknown) => {
