@@ -317,12 +317,8 @@ export default function (pi: ExtensionAPI) {
 	const updateStatus = () => {
 		const jobs = [...state.jobs.values()].filter((job) => !activeSessionId || job.sessionId === activeSessionId);
 		const running = jobs.filter((job) => job.status === "running").length;
-		activeUi?.setStatus("background-bash", running > 0 ? `background: ${running} running` : undefined);
-		activeUi?.setWidget(
-			"background-bash-jobs",
-			jobs.length > 0 ? [`Background jobs: ${running} running · ${jobs.length} total · ctrl+shift+j or /bg to view`] : undefined,
-			{ placement: "belowEditor" },
-		);
+		// One line, only while something runs: finished jobs stay reachable through /bg.
+		activeUi?.setStatus("background-bash", running > 0 ? `bg ${running} running · /bg` : undefined);
 	};
 
 	const sendCompletion = (job: Job) => {
@@ -833,7 +829,6 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		activeUi?.setStatus("background-bash", undefined);
-		activeUi?.setWidget("background-bash-jobs", undefined);
 		activeUi = undefined;
 		activeSessionId = undefined;
 		if (state.runtime?.updateStatus === updateStatus) state.runtime = undefined;
