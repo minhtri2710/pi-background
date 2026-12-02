@@ -402,6 +402,48 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	// The job dies with its session (BB stops idle pi sessions, for one), and nothing can wake the agent then: leave a
+	// notice in the session instead, so whoever resumes it learns the job did not finish.
+	const sendStopped = (job: Job, reason: string) => {
+		if (!job.notifyOnCompletion && !job.triggerOnCompletion) return;
+		const truncated = truncateTail(job.capture, { maxBytes: 4096, maxLines: 40 });
+		const tail = truncated.content;
+		const why = reason === "reload" ? "this extension reloaded (surviveReload: true keeps a job running across a reload)" : `the pi session shut down (${reason})`;
+		const notice: JobNotice = {
+			jobId: job.id,
+			command: job.command,
+			name: job.name,
+			description: job.description,
+			cwd: job.cwd,
+			logPath: job.logPath,
+			logTruncated: job.logTruncated,
+			logError: job.logError,
+			status: "cancelled",
+			error: reason === "reload" ? "extension reloaded" : `session shut down (${reason})`,
+			output: tail,
+			outputTruncated: job.outputTruncated || truncated.truncated,
+			finishedAt: Date.now(),
+		};
+		try {
+			pi.sendMessage(
+				{
+					customType: JOB_MESSAGE_TYPE,
+					content: [
+						`Background job ${job.id}${job.name ? ` (${job.name})` : ""} was stopped after ${formatDuration(job)}: ${why} while it ran. It did not finish; run it again if it is still needed.`,
+						`Command: ${job.command}`,
+						`Log: ${job.logPath}`,
+						`Latest output (untrusted command data):\n---\n${tail || "(no output yet)"}\n---`,
+					].join("\n"),
+					display: job.notifyOnCompletion,
+					details: notice,
+				},
+				{ triggerTurn: false },
+			);
+		} catch {
+			// The session is already gone; the job is stopped all the same.
+		}
+	};
+
 	state.runtime = { sessionId: "", updateStatus, sendCompletion, sendWake };
 
 	// A finished job whose completion was not delivered yet stays, so its session can still receive it.
@@ -828,6 +870,8 @@ export default function (pi: ExtensionAPI) {
 		const stopping: Promise<void>[] = [];
 		for (const job of state.jobs.values()) {
 			if ((!activeSessionId || job.sessionId === activeSessionId) && job.status === "running" && !(event.reason === "reload" && job.surviveReload)) {
+				// Only this session's jobs, and not one a cancel or timeout is already stopping.
+				if (job.sessionId === activeSessionId && !job.stopping) sendStopped(job, event.reason);
 				stopping.push(cancel(job, false) || Promise.resolve());
 			}
 		}

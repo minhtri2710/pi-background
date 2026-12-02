@@ -146,3 +146,36 @@ test("pruning keeps a finished job whose completion was not delivered, deletes p
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("a job stopped because its session shut down leaves a notice in that session, without starting a turn", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const sent: any[] = [];
+    const { tools, handlers } = load((message: unknown, options: unknown) => sent.push([message, options]));
+    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "reaped", getSessionFile: () => undefined } } as any;
+    handlers.session_start({}, ctx);
+    const other = { ...ctx, sessionManager: { getSessionId: () => "other", getSessionFile: () => undefined } };
+    const start = (params: object, context = ctx) => tools["pi-background"].execute("t", params, undefined, undefined, context);
+    const { details } = await start({ command: "echo queued; sleep 30", name: "lane", notifyOnCompletion: false });
+    // None of these get a notice: a job a cancel is already stopping, a job started quiet, another session's job.
+    const cancelling = await start({ command: "trap '' TERM; echo ready; sleep 30" });
+    const quiet = await start({ command: "sleep 30", notifyOnCompletion: false, triggerOnCompletion: false });
+    const elsewhere = await start({ command: "sleep 30" }, other);
+    for (const id of [details.jobId, cancelling.details.jobId]) while (!jobs().get(id).capture.match(/queued|ready/)) await new Promise((resolve) => setTimeout(resolve, 10));
+    await tools["pi-background-cancel"].execute("t", { jobId: cancelling.details.jobId }, undefined, undefined, ctx);
+    await handlers.session_shutdown({ type: "session_shutdown", reason: "quit" });
+    // A second shutdown with no session started stops every job left, and still writes none of another session's.
+    await handlers.session_shutdown({ type: "session_shutdown", reason: "quit" });
+    for (const id of [details.jobId, cancelling.details.jobId, quiet.details.jobId, elsewhere.details.jobId]) assert.equal((await settled(id)).status, "cancelled");
+    assert.equal(sent.length, 1);
+    const [message, options] = sent[0];
+    assert.equal(message.details.jobId, details.jobId);
+    assert.equal(message.details.status, "cancelled");
+    // Shown only to a job that asked to show its completion; the agent still reads it.
+    assert.equal(message.display, false);
+    assert.match(message.content, /stopped[\s\S]*session shut down \(quit\)[\s\S]*queued/);
+    assert.deepEqual(options, { triggerTurn: false });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
