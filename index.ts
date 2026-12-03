@@ -9,6 +9,7 @@ import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	getShellConfig,
+	SHELL_COMMAND_ENV_VAR,
 	truncateTail,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -511,11 +512,12 @@ export default function (pi: ExtensionAPI) {
 	const run = (job: Job, command: string, env: NodeJS.ProcessEnv, timeout: number | undefined) =>
 		new Promise<number>((resolve, reject) => {
 			const shell = getShellConfig();
-			const stdin = shell.commandTransport === "stdin";
-			const child = spawn(shell.shell, stdin ? shell.args : [...shell.args, command], {
+			const transport = shell.commandTransport ?? "argv";
+			const stdin = transport === "stdin";
+			const child = spawn(shell.shell, transport === "argv" ? [...shell.args, command] : shell.args, {
 				cwd: job.cwd,
 				detached: process.platform !== "win32",
-				env,
+				env: transport === "env" ? { ...env, [SHELL_COMMAND_ENV_VAR]: command } : env,
 				stdio: [stdin ? "pipe" : "ignore", "pipe", "pipe"],
 				windowsHide: true,
 			});
