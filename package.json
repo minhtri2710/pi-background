@@ -22,8 +22,8 @@
     "typecheck": "tsc -p ."
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.7.0",
-    "@earendil-works/pi-tui": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0",
     "@types/node": "^22.20.7",
     "typebox": "1.4.7",
     "typescript": "^7.0.2"
