@@ -5,7 +5,7 @@ Background shell jobs for Pi. Starts long-running commands without blocking the 
 ## Install
 
 ```sh
-pi install ~/Work/pi-extension/pi-background
+pi install <path to this directory>
 ```
 
 ## Tools and controls
@@ -18,6 +18,6 @@ pi install ~/Work/pi-extension/pi-background
 
 - Logs are written with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`) inside `<cwd>/.pi/tasks/` (with an automatic `*` `.gitignore`), capped at 50 MiB per log; retained jobs in memory are capped at 100 (finished jobs with undelivered completions are kept until delivered). Starting a job prunes week-old `bg-*.log` files left behind in `.pi/tasks/`.
 - Each job receives only the current session's `PI_*` environment variables (`PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, `PI_REASONING_LEVEL`) and inherits the rest of Pi's process environment, matching Pi's `bash` tool.
-- Command output is treated as untrusted data and sanitized of control/format characters; running jobs are killed when Pi exits (and on `/reload` unless `surviveReload: true`).
+- Command output is treated as untrusted data and sanitized of control/format characters; running jobs of a session are killed when it ends: Pi exits, the session is switched or forked, or on `/reload` unless `surviveReload: true`. The cancel tool returns once the job has its final status and its log is closed.
 
 Run checks with `npm run typecheck && npm test`.

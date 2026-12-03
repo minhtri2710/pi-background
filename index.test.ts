@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -42,6 +42,7 @@ test("wakeAfter wakes the agent once with the latest output while the job runs, 
     assert.deepEqual(options, { deliverAs: "steer", triggerTurn: true });
     assert.notEqual(quick.details.jobId, message.details.jobId);
     await tools["pi-background-cancel"].execute("t", { jobId: slow.details.jobId }, undefined, undefined, ctx);
+    await settled(slow.details.jobId);
     await assert.rejects(tools["pi-background"].execute("t", { command: "true", wakeAfter: 0 }, undefined, undefined, ctx), /Invalid timeout/);
   } finally {
     await rm(cwd, { recursive: true, force: true });
@@ -135,11 +136,15 @@ test("pruning keeps a finished job whose completion was not delivered, deletes p
     const first = await tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx("active"));
     const firstLog = jobs().get(first.details.jobId).logPath;
     await settled(first.details.jobId);
+    // A quiet job of another session has no notice to wait for, so it is pruned like any other.
+    const elsewhere = await tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx("other"));
+    await settled(elsewhere.details.jobId);
     const rest = await Promise.all(Array.from({ length: 100 }, () => tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx("active"))));
     for (const { details } of rest) await settled(details.jobId);
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.ok(jobs().has(waiting.details.jobId));
     assert.ok(!jobs().has(first.details.jobId));
+    assert.ok(!jobs().has(elsewhere.details.jobId));
     await assert.rejects(access(firstLog));
     assert.equal(jobs().size, 100);
   } finally {
@@ -232,9 +237,166 @@ test("the cancel tool returns after the job has stopped, and a flood of output k
     const flood = await tools["pi-background"].execute("t", { command: "yes x | head -c 1000000; echo END", notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
     const done = await settled(flood.details.jobId);
     assert.ok(done.outputTruncated);
-    assert.ok(done.capture.length <= 400 * 1024);
-    assert.match(done.capture, /END\s*$/);
+    assert.ok(done.output.length <= 400 * 1024);
+    assert.match(done.output, /END\s*$/);
   } finally {
     await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a multi-byte character cut at the end of a chunk is finished by its own stream, however the other stream interleaves", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools } = load(() => {});
+    const ctx = { cwd, sessionManager: { getSessionId: () => "utf8", getSessionFile: () => undefined } } as any;
+    // The euro sign is e2 82 ac: stdout gets its first two bytes, stderr a whole one, stdout the last byte.
+    const started = await tools["pi-background"].execute("t", { command: 'printf "\\342\\202"; sleep 0.3; printf "\\342\\202\\254" >&2; sleep 0.3; printf "\\254"', notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
+    assert.equal((await settled(started.details.jobId)).output, "\u20ac\u20ac");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("when the cancel tool returns, the job has its final status, its log is closed and its capture buffer is released", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools } = load(() => {});
+    const ctx = { cwd, sessionManager: { getSessionId: () => "final", getSessionFile: () => undefined } } as any;
+    const { details } = await tools["pi-background"].execute("t", { command: "echo ready; sleep 30", notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
+    while (!jobs().get(details.jobId).capture.includes("ready")) await new Promise((resolve) => setTimeout(resolve, 10));
+    await tools["pi-background-cancel"].execute("t", { jobId: details.jobId }, undefined, undefined, ctx);
+    const job = jobs().get(details.jobId);
+    assert.deepEqual([job.status, job.completionReady, job.logHandle, job.capture], ["cancelled", true, undefined, ""]);
+    assert.match(job.output, /ready/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+const loadFull = (sent: any[] = []) => {
+  const tools: Record<string, any> = {}, handlers: Record<string, any> = {}, renderers: Record<string, any> = {};
+  background({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerMessageRenderer: (name: string, render: any) => { renderers[name] = render; }, registerShortcut: () => {}, registerCommand: (name: string, command: any) => { tools[`/${name}`] = command; }, on: (name: string, handler: any) => { handlers[name] = handler; }, sendMessage: (...args: any[]) => sent.push(args) } as any);
+  return { tools, handlers, renderers };
+};
+const sessionCtx = (cwd: string, id: string, extra: object = {}) => ({ cwd, mode: "print", ui: { setStatus() {}, setWidget() {}, notify() {} }, sessionManager: { getSessionId: () => id, getSessionFile: () => undefined }, ...extra }) as any;
+const quiet = { notifyOnCompletion: false, triggerOnCompletion: false };
+const until = async (test: () => boolean, ms = 5000) => { const end = Date.now() + ms; while (!test() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 10)); assert.ok(test(), "condition not reached"); };
+
+test("a cancel does not return while the job's log is still being closed", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools } = loadFull();
+    const ctx = sessionCtx(cwd, "gate");
+    const { details } = await tools["pi-background"].execute("t", { command: "echo ready; sleep 30", ...quiet }, undefined, undefined, ctx);
+    const job = jobs().get(details.jobId);
+    await until(() => job.capture.includes("ready"));
+    // The close is held at a gate the test controls, so the order is observed instead of timed.
+    let reached = false, release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const close = job.logHandle.close.bind(job.logHandle);
+    job.logHandle.close = async () => { reached = true; await gate; return close(); };
+    let returned = false;
+    const cancelling = tools["pi-background-cancel"].execute("t", { jobId: details.jobId }, undefined, undefined, ctx).then(() => { returned = true; });
+    await until(() => reached);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(returned, false, "the cancel answered while the log was still open");
+    release();
+    await cancelling;
+    assert.deepEqual([job.status, job.logHandle], ["cancelled", undefined]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a long error with control characters stays inside the /bg pane's frame", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools } = loadFull();
+    const ctx = sessionCtx(cwd, "pane", { mode: "tui" });
+    const { details } = await tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx);
+    const job = await settled(details.jobId);
+    job.status = "failed";
+    job.error = `${"very long reason ".repeat(30)}\u001b[31m\nsecond line`;
+    let pane: any;
+    ctx.ui.custom = async (factory: any) => { pane = factory({ terminal: { rows: 30 }, requestRender() {} }, { fg: (_c: string, text: string) => text, bg: (_c: string, text: string) => text, bold: (text: string) => text }, { getKeys: () => ["x"], matches: () => false }, () => {}); };
+    await tools["/bg"].handler("", ctx);
+    try {
+      const { visibleWidth } = await import("@earendil-works/pi-tui");
+      for (const line of pane.render(80)) assert.ok(visibleWidth(line) <= 80, `${visibleWidth(line)} wide: ${JSON.stringify(line)}`);
+      // The TUI may add its own reset codes when it cuts a line; the command's own escape is gone.
+      assert.ok(!pane.render(80).join("\n").includes("\u001b[31m"));
+    } finally { pane.dispose(); }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a job past its timeout fails with it, and its completion reaches the session with the result", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const sent: any[] = [];
+    const { tools, handlers } = loadFull(sent);
+    const ctx = sessionCtx(cwd, "done");
+    handlers.session_start({}, ctx);
+    const slow = await tools["pi-background"].execute("t", { command: "sleep 30", timeout: 0.2 }, undefined, undefined, ctx);
+    const quick = await tools["pi-background"].execute("t", { command: "echo fine", name: "q" }, undefined, undefined, ctx);
+    await until(() => sent.length === 2);
+    const byJob = Object.fromEntries(sent.map(([message, options]) => [message.details.jobId, { notice: message.details, options }]));
+    assert.deepEqual([byJob[slow.details.jobId].notice.status, byJob[slow.details.jobId].notice.error], ["failed", "timeout"]);
+    assert.deepEqual([byJob[quick.details.jobId].notice.status, byJob[quick.details.jobId].notice.exitCode], ["completed", 0]);
+    assert.deepEqual(byJob[quick.details.jobId].options, { deliverAs: "steer", triggerTurn: true });
+    assert.match(sent.find(([message]) => message.details.jobId === quick.details.jobId)[0].content, /fine/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a reload stops the jobs that did not ask to survive it, and leaves the ones that did", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools, handlers } = loadFull();
+    const ctx = sessionCtx(cwd, "reload");
+    handlers.session_start({}, ctx);
+    const stays = await tools["pi-background"].execute("t", { command: "sleep 30", surviveReload: true, ...quiet }, undefined, undefined, ctx);
+    const goes = await tools["pi-background"].execute("t", { command: "sleep 30", ...quiet }, undefined, undefined, ctx);
+    await handlers.session_shutdown({ reason: "reload" }, ctx);
+    assert.equal(jobs().get(goes.details.jobId).status, "cancelled");
+    assert.equal(jobs().get(stays.details.jobId).status, "running");
+    await tools["pi-background-cancel"].execute("t", { jobId: stays.details.jobId }, undefined, undefined, ctx);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a failed job's notice shows its exit code, with an error from the command cleaned of control characters", async () => {
+  const { renderers } = loadFull();
+  const theme = { fg: (_c: string, text: string) => text, bg: (_c: string, text: string) => text, bold: (text: string) => text };
+  const notice = { jobId: "bg-1", command: "false", logPath: "/tmp/x\u001b[2Jy.log", logTruncated: false, status: "failed", exitCode: 3, error: "bad\u001b[31m thing", output: "", outputTruncated: false, finishedAt: 1 };
+  const box = renderers["background-bash"]({ details: notice }, { expanded: false, outputPad: 0 }, theme);
+  const text = box.render(120).join("\n");
+  assert.match(text, /failed \[bg-1\] \(exit code 3\)/);
+  assert.ok(!text.includes("\u001b"), JSON.stringify(text));
+});
+
+test("a log directory that is a symlink is refused, and a log stops at 50 MiB while the job keeps its tail", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  const elsewhere = await mkdtemp(join(tmpdir(), "bg-elsewhere-"));
+  try {
+    const { tools } = loadFull();
+    const ctx = sessionCtx(cwd, "bounds");
+    await mkdir(join(cwd, ".pi"));
+    await symlink(elsewhere, join(cwd, ".pi", "tasks"));
+    await assert.rejects(tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx), /real directory/);
+    assert.deepEqual(await readdir(elsewhere), []);
+    await rm(join(cwd, ".pi", "tasks"));
+    const { details } = await tools["pi-background"].execute("t", { command: "head -c 54000000 /dev/zero | tr '\\0' x; echo END", ...quiet }, undefined, undefined, ctx);
+    const job = await settled(details.jobId);
+    await until(() => job.completionReady);
+    assert.equal(job.logTruncated, true);
+    assert.equal((await stat(job.logPath)).size, 50 * 1024 * 1024);
+    assert.match(job.output, /END\s*$/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+    await rm(elsewhere, { recursive: true, force: true });
   }
 });

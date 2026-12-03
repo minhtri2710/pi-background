@@ -91,7 +91,11 @@ interface Job {
 	completionSent: boolean;
 	completionReady: boolean;
 	wakeTimer?: ReturnType<typeof setTimeout>;
-	decoder: TextDecoder;
+	/** One per stream: a multi-byte character cut at a chunk end is finished by the same stream, not by the other one. */
+	decoders: [TextDecoder, TextDecoder];
+	/** Settles once the job has its final status and its log is closed. */
+	finished: Promise<void>;
+	resolveFinished: () => void;
 	pid?: number;
 	stopping?: Promise<void>;
 }
@@ -223,7 +227,8 @@ async function pruneOldLogs(dir: string, keep: ReadonlySet<string>): Promise<voi
 		const path = join(dir, name);
 		if (!/^bg-[0-9a-f-]{36}\.log$/.test(name) || keep.has(path)) continue;
 		const info = await lstat(path).catch(() => undefined);
-		if (info?.isFile() && info.mtimeMs < cutoff) await rm(path, { force: true });
+		// One log that cannot be removed does not keep the others.
+		if (info?.isFile() && info.mtimeMs < cutoff) await rm(path, { force: true }).catch(() => {});
 	}
 }
 
@@ -283,7 +288,6 @@ function appendLog(job: Job, text: string): void {
 		})
 		.catch((error: unknown) => {
 			job.logError = error instanceof Error ? error.message : String(error);
-			job.logTruncated = true;
 		})
 		.finally(() => {
 			job.logPendingBytes -= length;
@@ -300,12 +304,12 @@ function formatJobStatus(job: Pick<Job, "status" | "exitCode" | "error" | "timed
 	if (job.status === "completed") return `completed (exit code ${job.exitCode ?? 0})`;
 	if (job.status === "cancelled") return "cancelled";
 	if (job.timedOut) return "failed (timeout)";
-	if (job.error) return `failed (${job.error})`;
+	if (job.error) return `failed (${sanitizeText(job.error).replace(/\s+/g, " ")})`;
 	return `failed (exit code ${job.exitCode ?? "unknown"})`;
 }
 
 function formatDuration(job: Pick<Job, "startedAt" | "finishedAt">): string {
-	const seconds = Math.floor(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000);
+	const seconds = Math.max(0, Math.floor(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000));
 	return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
 }
 
@@ -452,7 +456,7 @@ export default function (pi: ExtensionAPI) {
 		if (state.jobs.size <= MAX_RETAINED_JOBS) return;
 		for (const [id, job] of state.jobs) {
 			if (state.jobs.size <= MAX_RETAINED_JOBS) break;
-			if (job.completionReady && (job.completionSent || !job.announceOnFinish)) {
+			if (job.completionReady && (job.completionSent || !job.announceOnFinish || (!job.notifyOnCompletion && !job.triggerOnCompletion))) {
 				state.jobs.delete(id);
 				void rm(job.logPath, { force: true }).catch(() => {});
 			}
@@ -464,12 +468,11 @@ export default function (pi: ExtensionAPI) {
 		status: Exclude<JobStatus, "running">,
 		exitCode?: number,
 		error?: string,
-		shouldAnnounce = job.announceOnFinish,
 	) => {
 		if (job.finishedAt !== undefined) return;
 		clearTimeout(job.wakeTimer);
 
-		const finalChunk = sanitizeText(job.decoder.decode());
+		const finalChunk = job.decoders.map((decoder) => sanitizeText(decoder.decode())).join("");
 		appendCapture(job, finalChunk);
 		appendLog(job, finalChunk);
 		job.status = status;
@@ -482,15 +485,18 @@ export default function (pi: ExtensionAPI) {
 		});
 		job.output = truncated.content;
 		job.outputTruncated ||= truncated.truncated;
+		// Only `output` is read from now on: the capture buffer is not kept beside it.
+		job.capture = "";
 		await job.logQueue;
 		await job.logHandle?.close().catch((error: unknown) => {
 			job.logError ||= error instanceof Error ? error.message : String(error);
 		});
 		job.logHandle = undefined;
 		job.completionReady = true;
-		pruneFinishedJobs();
 		state.runtime?.updateStatus();
-		if (shouldAnnounce) state.runtime?.sendCompletion(job);
+		job.resolveFinished();
+		if (job.announceOnFinish) state.runtime?.sendCompletion(job);
+		pruneFinishedJobs();
 	};
 
 	const cancel = (job: Job, shouldAnnounce = true) => {
@@ -540,15 +546,15 @@ export default function (pi: ExtensionAPI) {
 				clearTimeout(idle);
 				idle = setTimeout(() => settle(), 100);
 			};
-			const onData = (data: Buffer) => {
+			const onData = (stream: 0 | 1) => (data: Buffer) => {
 				if (exitCode !== undefined) armIdle();
 				if (job.finishedAt !== undefined) return;
-				const text = sanitizeText(job.decoder.decode(data, { stream: true }));
+				const text = sanitizeText(job.decoders[stream].decode(data, { stream: true }));
 				appendCapture(job, text);
 				appendLog(job, text);
 			};
-			child.stdout?.on("data", onData);
-			child.stderr?.on("data", onData);
+			child.stdout?.on("data", onData(0));
+			child.stderr?.on("data", onData(1));
 			child.once("error", (error) => settle(error));
 			child.once("exit", (code, signal) => {
 				exitCode = code ?? (signal ? 128 + (osConstants.signals[signal] ?? 0) : 1);
@@ -560,7 +566,10 @@ export default function (pi: ExtensionAPI) {
 	const start = async (params: BackgroundBashParams, ctx: ExtensionContext, signal?: AbortSignal): Promise<Job> => {
 		validateTimeout(params.timeout);
 		validateTimeout(params.wakeAfter);
-		const refused = () => (shuttingDown ? new Error("The session is shutting down") : signal?.aborted ? new Error("Start aborted") : undefined);
+		const refused = () => {
+			if (shuttingDown) return new Error("The session is shutting down");
+			if (signal?.aborted) return new Error("Start aborted");
+		};
 		const id = `bg-${randomUUID()}`;
 		const canonicalCwd = await realpath(ctx.cwd);
 		const early = refused();
@@ -592,8 +601,11 @@ export default function (pi: ExtensionAPI) {
 			surviveReload: params.surviveReload ?? false,
 			completionSent: false,
 			completionReady: false,
-			decoder: new TextDecoder(),
+			decoders: [new TextDecoder(), new TextDecoder()],
+			finished: Promise.resolve(),
+			resolveFinished: () => {},
 		};
+		job.finished = new Promise<void>((resolve) => { job.resolveFinished = resolve; });
 
 		job.logReady = (async () => {
 			const piDir = join(canonicalCwd, ".pi");
@@ -669,13 +681,13 @@ export default function (pi: ExtensionAPI) {
 		const icon = notice.status === "completed" ? theme.fg("success", "●") : theme.fg("error", "●");
 		let text = `${icon} ${notice.name ? `"${notice.name}"` : "Background command"} "${previewCommand(notice.command)}" ${notice.status}`;
 		if (notice.jobId) text += theme.fg("dim", ` [${notice.jobId}]`);
-		if (notice.status === "completed" && notice.exitCode !== undefined) {
+		if ((notice.status === "completed" || notice.status === "failed") && notice.exitCode !== undefined) {
 			text += theme.fg("dim", ` (exit code ${notice.exitCode})`);
 		}
 		if (notice.description) text += `\n${theme.fg("dim", notice.description)}`;
-		if (notice.error) text += `\n${theme.fg("error", notice.error)}`;
-		text += `\n${theme.fg("dim", `Log: ${notice.logPath}${notice.logTruncated ? " (truncated)" : ""}`)}`;
-		if (notice.logError) text += `\n${theme.fg("warning", `Log unavailable: ${notice.logError}`)}`;
+		if (notice.error) text += `\n${theme.fg("error", sanitizeText(notice.error))}`;
+		text += `\n${theme.fg("dim", `Log: ${sanitizeText(notice.logPath)}${notice.logTruncated ? " (truncated)" : ""}`)}`;
+		if (notice.logError) text += `\n${theme.fg("warning", `Log unavailable: ${sanitizeText(notice.logError)}`)}`;
 		if (expanded && notice.output) {
 			text += `\n${theme.fg("dim", notice.output)}`;
 			if (notice.outputTruncated) text += `\n${theme.fg("warning", "(output truncated)")}`;
@@ -744,8 +756,10 @@ export default function (pi: ExtensionAPI) {
 			if (!job || job.sessionId !== ctx.sessionManager.getSessionId()) throw new Error(`Unknown background job ${params.jobId}`);
 			const stopping = cancel(job, false);
 			if (!stopping) return { content: [{ type: "text", text: `Background job ${job.id} already ${formatJobStatus(job)}.` }], details: { jobId: job.id, status: job.status } };
+			// The status and the log are final when this returns: the log path is not still being written.
 			await stopping;
-			return { content: [{ type: "text", text: `Cancelled background job ${job.id}${job.name ? ` (${job.name})` : ""}. Log: ${job.logPath}` }], details: { jobId: job.id, status: "cancelled" } };
+			await job.finished;
+			return { content: [{ type: "text", text: `${job.status === "cancelled" ? "Cancelled" : "Job ended before the cancel took effect:"} background job ${job.id}${job.name ? ` (${job.name})` : ""}. Log: ${job.logPath}` }], details: { jobId: job.id, status: job.status } };
 		},
 	});
 
@@ -799,8 +813,10 @@ export default function (pi: ExtensionAPI) {
 							const content = truncateToWidth(text, inner, "…", true);
 							return `${border("│")}${selected ? theme.bg("selectedBg", ` ${content} `) : ` ${content} `}${border("│")}`;
 						};
-						const rule = (title = "") =>
-							border(`├${title ? `─ ${title} ` : ""}${"─".repeat(Math.max(0, inner + 2 - (title ? visibleWidth(title) + 3 : 0)))}┤`);
+						const rule = (heading = "") => {
+							const title = truncateToWidth(sanitizeText(heading).replace(/\s+/g, " "), Math.max(1, inner - 1), "…");
+							return border(`├${title ? `─ ${title} ` : ""}${"─".repeat(Math.max(0, inner + 2 - (title ? visibleWidth(title) + 3 : 0)))}┤`);
+						};
 						const running = list.filter((item) => item.status === "running").length;
 						const title = truncateToWidth(`Background jobs · ${running} running · ${list.length} total`, Math.max(1, inner - 1), "…");
 						const lines = [border(`╭─ ${title} ${"─".repeat(Math.max(0, inner - visibleWidth(title) - 1))}╮`)];
@@ -827,7 +843,8 @@ export default function (pi: ExtensionAPI) {
 							const outputHeight = Math.max(3, Math.min(outputLines.length, height - lines.length - 3 - Number(job.outputTruncated || job.logTruncated) - hintFor(`↑${outputLines.length} lines · `).length));
 							const view = tailWindow(outputLines, outputHeight, scroll);
 							scroll = view.scroll;
-							const hint = hintFor(scroll > 0 ? `↑${scroll} lines · ` : job.status === "running" ? "following · " : "");
+							const position = scroll > 0 ? `↑${scroll} lines · ` : "";
+							const hint = hintFor(position || (job.status === "running" ? "following · " : ""));
 							const body = view.lines.length > 0 ? view.lines : [theme.fg("dim", "(no output yet)")];
 							for (let index = 0; index < outputHeight; index++) lines.push(row(body[index] ?? ""));
 							lines.push(rule());
