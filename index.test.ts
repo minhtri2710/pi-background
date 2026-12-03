@@ -179,3 +179,62 @@ test("a job stopped because its session shut down leaves a notice in that sessio
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("a start after shutdown or abort is refused and leaves no process or log behind", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools, handlers } = load(() => {});
+    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "late", getSessionFile: () => undefined } } as any;
+    handlers.session_start({}, ctx);
+    const before = jobs().size;
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(tools["pi-background"].execute("t", { command: "sleep 30" }, controller.signal, undefined, ctx), /aborted/);
+    await handlers.session_shutdown({ type: "session_shutdown", reason: "quit" });
+    await assert.rejects(tools["pi-background"].execute("t", { command: "sleep 30" }, undefined, undefined, ctx), /shutting down/);
+    assert.equal(jobs().size, before);
+    const { readdir } = await import("node:fs/promises");
+    assert.deepEqual((await readdir(join(cwd, ".pi/tasks")).catch(() => [])).filter((name) => name.endsWith(".log")), []);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("C1 controls are dropped from output, the start preview survives a missing command, and an error result is not shown as running", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools } = load(() => {});
+    const ctx = { cwd, sessionManager: { getSessionId: () => "c1", getSessionFile: () => undefined } } as any;
+    const started = await tools["pi-background"].execute("t", { command: "printf 'a\\302\\205b'", notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
+    assert.equal((await settled(started.details.jobId)).output.trim(), "ab");
+    const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+    const render = (component: any) => component.render(200).join("\n");
+    assert.doesNotThrow(() => tools["pi-background"].renderCall({}, theme));
+    const failed = tools["pi-background"].renderResult({ content: [{ type: "text", text: "Invalid timeout" }] }, {}, theme, { isError: true });
+    assert.match(render(failed), /Invalid timeout/);
+    assert.doesNotMatch(render(failed), /running/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("the cancel tool returns after the job has stopped, and a flood of output keeps only the tail", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools } = load(() => {});
+    const ctx = { cwd, sessionManager: { getSessionId: () => "await", getSessionFile: () => undefined } } as any;
+    const { details } = await tools["pi-background"].execute("t", { command: "trap '' TERM; echo ready; sleep 30" }, undefined, undefined, ctx);
+    while (!jobs().get(details.jobId).capture.includes("ready")) await new Promise((resolve) => setTimeout(resolve, 10));
+    const started = Date.now();
+    await tools["pi-background-cancel"].execute("t", { jobId: details.jobId }, undefined, undefined, ctx);
+    // The tool waits out the SIGTERM grace instead of answering at once.
+    assert.ok(Date.now() - started >= 1900);
+    const flood = await tools["pi-background"].execute("t", { command: "yes x | head -c 1000000; echo END", notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
+    const done = await settled(flood.details.jobId);
+    assert.ok(done.outputTruncated);
+    assert.ok(done.capture.length <= 400 * 1024);
+    assert.match(done.capture, /END\s*$/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
