@@ -400,3 +400,73 @@ test("a log directory that is a symlink is refused, and a log stops at 50 MiB wh
     await rm(elsewhere, { recursive: true, force: true });
   }
 });
+
+/** A session `sess-a` of a fake Pi whose shellCommandPrefix sets CUSTOM_BG_PREFIX. */
+async function sessionA() {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-fixes-"));
+  const sent: any[] = [];
+  const handlers: Record<string, Function> = {};
+  const tools: Record<string, any> = {};
+  const pi = {
+    on: (name: string, fn: Function) => { handlers[name] = fn; },
+    registerTool: (tool: any) => { tools[tool.name] = tool; },
+    registerCommand: () => {},
+    registerShortcut: () => {},
+    registerMessageRenderer: () => {},
+    sendMessage: (message: unknown, options: unknown) => { sent.push({ message, options }); },
+    getSettings: () => ({ shellCommandPrefix: "export CUSTOM_BG_PREFIX=yes_prefix" }),
+  };
+  const { default: background } = await import("./index.ts");
+  background(pi as any);
+  const ctx = {
+    cwd,
+    mode: "rpc",
+    hasUI: true,
+    ui: { setStatus: () => {}, notify: () => {} },
+    sessionManager: { getSessionId: () => "sess-a", getSessionFile: () => undefined },
+  } as any;
+  handlers.session_start({}, ctx);
+  return { cwd, sent, handlers, tools, ctx };
+}
+
+test("a job's structuredContent names its job, and the shell command prefix and PATH reach it", async () => {
+  const { cwd, tools, ctx } = await sessionA();
+  try {
+    const run = await tools["pi-background"].execute("t", { command: "echo $CUSTOM_BG_PREFIX:$PATH", ...quiet }, undefined, undefined, ctx);
+    assert.ok(run.structuredContent);
+    assert.equal(run.structuredContent.jobId, run.details.jobId);
+    const job = jobs().get(run.details.jobId);
+    await job.finished;
+    assert.match(job.output, /yes_prefix:/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("cancelling a job stops its wakeAfter timer", async () => {
+  const { cwd, sent, tools, ctx } = await sessionA();
+  try {
+    const woken = await tools["pi-background"].execute("t", { command: "sleep 30", wakeAfter: 0.1, ...quiet }, undefined, undefined, ctx);
+    const cancelled = await tools["pi-background-cancel"].execute("t", { jobId: woken.details.jobId }, undefined, undefined, ctx);
+    assert.deepEqual(cancelled.structuredContent, { jobId: woken.details.jobId, status: "cancelled" });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(sent.some((item) => item.message?.details?.jobId === woken.details.jobId), false);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("one session shutting down leaves another session's job running", async () => {
+  const { cwd, tools, handlers, ctx } = await sessionA();
+  try {
+    const other = await tools["pi-background"].execute("t", { command: "sleep 30", ...quiet }, undefined, undefined, sessionCtx(cwd, "sess-b"));
+    await handlers.session_shutdown({ reason: "quit" }, ctx);
+    assert.equal(jobs().get(other.details.jobId).status, "running");
+    const { tools: t2, handlers: h2 } = loadFull();
+    h2.session_start({}, sessionCtx(cwd, "sess-b"));
+    await t2["pi-background-cancel"].execute("t", { jobId: other.details.jobId }, undefined, undefined, sessionCtx(cwd, "sess-b"));
+    await h2.session_shutdown({ reason: "quit" }, sessionCtx(cwd, "sess-b"));
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
