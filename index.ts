@@ -547,9 +547,12 @@ export default function (pi: ExtensionAPI) {
 				child.stdin?.on("error", () => {});
 				child.stdin?.end(effectiveCommand);
 			}
-			job.logPause = (paused: boolean) => {
-				if (paused) { child.stdout?.pause(); child.stderr?.pause(); }
-				else { child.stdout?.resume(); child.stderr?.resume(); }
+			// A paused stream is quiet because nobody reads it, not because the command is done: idle must not settle then.
+			let paused = false;
+			job.logPause = (pause: boolean) => {
+				paused = pause;
+				if (pause) { child.stdout?.pause(); child.stderr?.pause(); }
+				else { child.stdout?.resume(); child.stderr?.resume(); if (exitCode !== undefined) armIdle(); }
 			};
 			job.pid = child.pid;
 			const timer = timeout === undefined ? undefined : setTimeout(() => {
@@ -572,7 +575,7 @@ export default function (pi: ExtensionAPI) {
 			// A background process can hold the pipes after the shell exits: finish once they are quiet, as Pi does.
 			const armIdle = () => {
 				clearTimeout(idle);
-				idle = setTimeout(() => settle(), 100);
+				idle = setTimeout(() => { if (!paused) settle(); }, 100);
 			};
 			const onData = (stream: 0 | 1) => (data: Buffer) => {
 				if (exitCode !== undefined) armIdle();
@@ -658,8 +661,10 @@ export default function (pi: ExtensionAPI) {
 		const env: NodeJS.ProcessEnv = { ...process.env };
 		for (const key of ["PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"]) delete env[key];
 		const binDir = join(getAgentDir(), "bin");
-		const currentPath = env.PATH ?? "";
-		env.PATH = currentPath ? `${binDir}${delimiter}${currentPath}` : binDir;
+		// As Pi's getShellEnv: the PATH key in whatever case the platform spells it, and binDir only once.
+		const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+		const currentPath = env[pathKey] ?? "";
+		if (!currentPath.split(delimiter).includes(binDir)) env[pathKey] = currentPath ? `${binDir}${delimiter}${currentPath}` : binDir;
 		env.PI_SESSION_ID = ctx.sessionManager.getSessionId();
 		const sessionFile = ctx.sessionManager.getSessionFile();
 		if (sessionFile) env.PI_SESSION_FILE = sessionFile;
@@ -890,7 +895,8 @@ export default function (pi: ExtensionAPI) {
 							lines.push(rule(`${formatJobStatus(job)} · ${formatDuration(job)}`));
 							lines.push(row(theme.fg("dim", `$ ${previewCommand(job.command, inner)}`)));
 							const output = job.status === "running" ? job.capture : job.output;
-							const outputLines = terminalLines(output, inner);
+							// Only the rows on screen or scrolled to: a 50KB capture is not wrapped for every repaint.
+							const outputLines = terminalLines(output, inner, height + scroll);
 							// Configurable keys come from the user's keybindings; the hint wraps so a narrow pane keeps every key.
 							const keys = (id: Parameters<typeof keybindings.getKeys>[0]) => keybindings.getKeys(id).join("/");
 							const hintFor = (position: string) => wrapTextWithAnsi(theme.fg("dim", `${position}j/k job · ${keys("tui.select.pageUp")}/${keys("tui.select.pageDown")} scroll · G end · ${job.status === "running" ? "x cancel · " : ""}${keys("tui.select.cancel")} close`), inner);

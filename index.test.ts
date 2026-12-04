@@ -444,6 +444,30 @@ test("a job's structuredContent names its job, and the shell command prefix and 
 });
 
 test("cancelling a job stops its wakeAfter timer", async () => {
+test("binDir goes into the PATH key the environment has, whatever its case, and only once", async () => {
+  const { cwd, tools, ctx } = await sessionA();
+  const saved = process.env.PATH;
+  try {
+    const { getAgentDir } = await import("@earendil-works/pi-coding-agent");
+    const binDir = join(getAgentDir(), "bin");
+    const pathOf = async (name: string) => {
+      const run = await tools["pi-background"].execute("t", { command: `echo "[$(env | grep -i '^path=' | cut -d= -f1,2- | tr '\\n' ';')]"`, ...quiet }, undefined, undefined, ctx);
+      const job = jobs().get(run.details.jobId);
+      await job.finished;
+      return /\[(.*)\]/.exec(job.output)?.[1];
+    };
+    delete process.env.PATH;
+    process.env.Path = "/usr/bin:/bin";
+    assert.equal(await pathOf("Path"), `Path=${binDir}:/usr/bin:/bin;`, "one key, in the case the environment has");
+    process.env.Path = `/usr/bin:${binDir}`;
+    assert.equal(await pathOf("Path"), `Path=/usr/bin:${binDir};`, "already present: unchanged");
+  } finally {
+    delete process.env.Path;
+    process.env.PATH = saved;
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
   const { cwd, sent, tools, ctx } = await sessionA();
   try {
     const woken = await tools["pi-background"].execute("t", { command: "sleep 30", wakeAfter: 0.1, ...quiet }, undefined, undefined, ctx);
