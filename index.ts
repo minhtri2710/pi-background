@@ -202,6 +202,9 @@ function terminate(job: Job): Promise<void> {
 			if (alive && Date.now() < deadline) return;
 			clearInterval(check);
 			if (alive) {
+				// As Pi does on macOS: stop the group first. A shell whose foreground child is killed would otherwise
+				// run its next command before its own SIGKILL arrives; a stopped group runs nothing in between.
+				if (process.platform === "darwin") signalGroup(pid, "SIGSTOP");
 				signalGroup(pid, "SIGKILL");
 			}
 			resolve();
