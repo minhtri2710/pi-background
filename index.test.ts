@@ -3,6 +3,7 @@ import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { workerExtensions } from "@minhtri2710/pi-durable-shared/worker-extensions";
 import background from "./index.ts";
 
 test("pi-background-cancel stops a running job of this session and refuses another session's", async () => {
@@ -443,7 +444,6 @@ test("a job's structuredContent names its job, and the shell command prefix and 
   }
 });
 
-test("cancelling a job stops its wakeAfter timer", async () => {
 test("binDir goes into the PATH key the environment has, whatever its case, and only once", async () => {
   const { cwd, tools, ctx } = await sessionA();
   const saved = process.env.PATH;
@@ -468,6 +468,7 @@ test("binDir goes into the PATH key the environment has, whatever its case, and 
   }
 });
 
+test("cancelling a job stops its wakeAfter timer", async () => {
   const { cwd, sent, tools, ctx } = await sessionA();
   try {
     const woken = await tools["pi-background"].execute("t", { command: "sleep 30", wakeAfter: 0.1, ...quiet }, undefined, undefined, ctx);
@@ -493,4 +494,61 @@ test("one session shutting down leaves another session's job running", async () 
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("a worker starts a job, reads its output and exit status, and cancels a running one; an unknown job is reported lost", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const sent: unknown[] = [];
+    const { handlers } = load((message: unknown) => sent.push(message));
+    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "worker", getSessionFile: () => undefined } } as any;
+    handlers.session_start({}, ctx);
+    const extension = workerExtensions().find((item) => item.name === "workers.ext.pi-background")!;
+    const worker: Record<string, any> = Object.fromEntries(extension.tools!.map((tool: any) => [tool.name, tool]));
+    const call = (name: string, args: object) => worker[name].execute(args, { env: { cwd } }, {});
+    const text = (result: any) => result.output[0].text;
+    const poll = async (jobId: string) => { for (;;) { const result = await call("pi-background-log", { jobId }); if (result.structuredOutput.status !== "running") return result; await new Promise((resolve) => setTimeout(resolve, 10)); } };
+
+    const started = await call("pi-background", { command: "echo one; echo two; exit 3" });
+    const done = await poll(started.structuredOutput.jobId);
+    assert.equal(done.structuredOutput.status, "failed");
+    assert.equal(done.structuredOutput.exitCode, 3);
+    assert.match(text(done), /exit code 3[\s\S]*one\ntwo/);
+    assert.equal(done.structuredOutput.output, "one\ntwo\n");
+    assert.equal((await call("pi-background-log", { jobId: started.structuredOutput.jobId, tail: 1 })).structuredOutput.output, "two");
+
+    const slow = await call("pi-background", { command: "echo going; sleep 30" });
+    assert.equal(slow.structuredOutput.status, "running");
+    const cancelled = await call("pi-background-cancel", { jobId: slow.structuredOutput.jobId });
+    assert.equal(cancelled.structuredOutput.status, "cancelled");
+    assert.equal(jobs().get(slow.structuredOutput.jobId).status, "cancelled");
+
+    for (const name of ["pi-background-log", "pi-background-cancel"]) {
+      const lost = await call(name, { jobId: "bg-00000000-0000-0000-0000-000000000000" });
+      assert.equal(lost.isError, true);
+      assert.match(text(lost), /job not found \(lost on restart\)/);
+    }
+    assert.deepEqual(sent, [], "a worker polls its jobs: no completion or wake-up reaches the session");
+    // The session's own tool does not see a job of its own through a worker tool, and the other way round.
+    const own = await load(() => {}).tools["pi-background"].execute("t", { command: "sleep 30" }, undefined, undefined, ctx);
+    assert.equal((await call("pi-background-log", { jobId: own.details.jobId })).isError, true);
+    await load(() => {}).tools["pi-background-cancel"].execute("t", { jobId: own.details.jobId }, undefined, undefined, ctx);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("the worker tools are offered while the extension loads, stay through a reload, and are withdrawn at a real shutdown", async () => {
+  const names = () => workerExtensions().filter((item) => item.name === "workers.ext.pi-background").length;
+  const { handlers } = load(() => {});
+  const ctx = { cwd: tmpdir(), mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "reg", getSessionFile: () => undefined } } as any;
+  assert.equal(names(), 1);
+  await handlers.session_shutdown({ reason: "reload" });
+  assert.equal(names(), 1);
+  await handlers.session_shutdown({ reason: "quit" });
+  assert.equal(names(), 0);
+  handlers.session_start({}, ctx);
+  assert.equal(names(), 1);
+  await handlers.session_shutdown({ reason: "quit" });
+  assert.equal(names(), 0);
 });

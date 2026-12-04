@@ -16,7 +16,9 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Box, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { registerWorkerExtension } from "@minhtri2710/pi-durable-shared/worker-extensions";
 import { tailWindow, terminalLines } from "./job-output-preview.ts";
+import { workerJobExtension, type WorkerJobHost, type WorkerJobView } from "./worker-tools.ts";
 
 const MAX_CAPTURE_BYTES = DEFAULT_MAX_BYTES * 2;
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -68,6 +70,8 @@ interface Job {
 	name?: string;
 	description?: string;
 	cwd: string;
+	/** Started by a durable worker's tool: the worker polls it, so no notice or wake-up is sent for it. */
+	worker: boolean;
 	logPath: string;
 	logHandle?: FileHandle;
 	logQueue: Promise<void>;
@@ -101,6 +105,14 @@ interface Job {
 	pid?: number;
 	stopping?: Promise<void>;
 }
+
+/** What a job needs of the session that starts it: a worker's own working directory goes with the session's identity. */
+type StartOrigin = {
+	cwd: string;
+	sessionManager: Pick<ExtensionContext["sessionManager"], "getSessionId" | "getSessionFile">;
+	model?: ExtensionContext["model"];
+	thinkingLevel?: ExtensionContext["thinkingLevel"];
+};
 
 type StartDetails = {
 	jobId: string;
@@ -336,6 +348,8 @@ export default function (pi: ExtensionAPI) {
 	const state = getProcessState();
 	let activeUi: ExtensionContext["ui"] | undefined;
 	let activeSessionId: string | undefined;
+	let activeCtx: ExtensionContext | undefined;
+	let unregisterWorkerTools: (() => void) | undefined;
 	let shuttingDown = false;
 
 	const updateStatus = () => {
@@ -594,7 +608,7 @@ export default function (pi: ExtensionAPI) {
 			child.once("close", () => settle());
 		});
 
-	const start = async (params: BackgroundBashParams, ctx: ExtensionContext, signal?: AbortSignal): Promise<Job> => {
+	const start = async (params: BackgroundBashParams, ctx: StartOrigin, signal?: AbortSignal, worker = false): Promise<Job> => {
 		validateTimeout(params.timeout);
 		validateTimeout(params.wakeAfter);
 		const refused = () => {
@@ -613,6 +627,7 @@ export default function (pi: ExtensionAPI) {
 			name: sanitizeLabel(params.name),
 			description: sanitizeLabel(params.description),
 			cwd: ctx.cwd,
+			worker,
 			logPath,
 			logQueue: Promise.resolve(),
 			logBytes: 0,
@@ -625,7 +640,7 @@ export default function (pi: ExtensionAPI) {
 			outputTruncated: false,
 			timedOut: false,
 			cancelRequested: false,
-			announceOnFinish: true,
+			announceOnFinish: !worker,
 			notifyOnCompletion: params.notifyOnCompletion ?? true,
 			triggerOnCompletion: params.triggerOnCompletion ?? true,
 			surviveReload: params.surviveReload ?? false,
@@ -820,6 +835,41 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	const workerView = (job: Job): WorkerJobView => ({
+		id: job.id,
+		status: job.status,
+		summary: formatJobStatus(job),
+		exitCode: job.exitCode,
+		logPath: job.logPath,
+		output: job.status === "running" ? job.capture : job.output,
+		outputTruncated: job.outputTruncated || job.logTruncated,
+	});
+	const workerJob = (jobId: string) => {
+		const job = state.jobs.get(jobId);
+		return job?.worker && job.sessionId === activeSessionId ? job : undefined;
+	};
+	const workerJobs: WorkerJobHost = {
+		async start(command, cwd, timeout, signal) {
+			if (!activeCtx) throw new Error("pi-background is not active in a Pi session");
+			const { sessionManager, model, thinkingLevel } = activeCtx;
+			const job = await start({ command, timeout, notifyOnCompletion: false, triggerOnCompletion: false }, { cwd, sessionManager, model, thinkingLevel }, signal, true);
+			return workerView(job);
+		},
+		view: (jobId) => { const job = workerJob(jobId); return job && workerView(job); },
+		async cancel(jobId) {
+			const job = workerJob(jobId);
+			if (!job) return undefined;
+			const stopping = cancel(job, false);
+			if (stopping) { await stopping; await job.finished; }
+			return workerView(job);
+		},
+		tail: (output, lines) => { const kept = truncateTail(output, { maxLines: lines, maxBytes: DEFAULT_MAX_BYTES }); return { text: kept.content, truncated: kept.truncated }; },
+	};
+	// Registered at load, and again by each session start: a shutdown that is no reload withdraws the tools.
+	const workerExtension = workerJobExtension(workerJobs);
+	const offerWorkerTools = () => { unregisterWorkerTools ??= registerWorkerExtension(workerExtension); };
+	offerWorkerTools();
+
 	const sessionJobs = (sessionId: string) =>
 		[...state.jobs.values()]
 			.filter((job) => job.sessionId === sessionId)
@@ -953,6 +1003,8 @@ export default function (pi: ExtensionAPI) {
 		shuttingDown = false;
 		activeUi = ctx.ui;
 		activeSessionId = ctx.sessionManager.getSessionId();
+		activeCtx = ctx;
+		offerWorkerTools();
 		state.runtime = { sessionId: activeSessionId, updateStatus, sendCompletion, sendWake };
 		updateStatus();
 		for (const job of state.jobs.values()) {
@@ -975,6 +1027,8 @@ export default function (pi: ExtensionAPI) {
 		activeUi?.setStatus("background-bash", undefined);
 		activeUi = undefined;
 		activeSessionId = undefined;
+		activeCtx = undefined;
+		if (event.reason !== "reload") { unregisterWorkerTools?.(); unregisterWorkerTools = undefined; }
 		if (state.runtime?.updateStatus === updateStatus) state.runtime = undefined;
 		// Pi may exit right after this: wait out the grace and log close (bounded) so a command ignoring SIGTERM is still killed.
 		await Promise.allSettled(stopping);
