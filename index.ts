@@ -440,7 +440,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	// The job dies with its session (BB stops idle pi sessions, for one), and nothing can wake the agent then: leave a
+	// The job dies with its session (an idle session stopped by its host, for one), and nothing can wake the agent then: leave a
 	// notice in the session instead, so whoever resumes it learns the job did not finish.
 	const sendStopped = (job: Job, reason: string) => {
 		if (!job.notifyOnCompletion && !job.triggerOnCompletion) return;
