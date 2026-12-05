@@ -39,6 +39,9 @@ const missing = (jobId: string) => ({ output: [{ type: "text" as const, text: lo
 const logState = Type.Object({ jobId: Type.String(), status: Type.String(), exitCode: Type.Optional(Type.Number()), logPath: Type.String(), output: Type.String(), truncated: Type.Boolean() });
 const tailSchema = Type.Optional(Type.Integer({ description: `How many of the last output lines to return (default ${DEFAULT_TAIL_LINES})`, minimum: 1 }));
 
+/** Prompt section: rendered only while the worker's request offers pi-background. */
+export const backgroundSection = { key: "pi_background", render: (input: { agent: { tools: readonly { name: string }[]; callable?: readonly { name: string }[] } }) => [...input.agent.tools, ...(input.agent.callable ?? [])].some((tool) => tool.name === "pi-background") ? "Start a command that can take minutes with pi-background and wait for it with pi-background-wait." : undefined };
+
 export function workerJobExtension(host: WorkerJobHost): Extension<ToolRegistration> {
 	/** The result of pi-background-log, and of a wait that has nothing left to wait for. */
 	const report = (job: WorkerJobView, tailLines: number | undefined, note?: string) => {
@@ -112,5 +115,5 @@ export function workerJobExtension(host: WorkerJobHost): Extension<ToolRegistrat
 			return { output: [{ type: "text", text: `Background job ${job.id} ${job.summary}.` }], structuredOutput: stateOf(job) };
 		},
 	});
-	return defineExtension({ name: `${WORKER_EXTENSION_PREFIX}pi-background`, tools: [start, log, wait, cancel] }) as Extension<ToolRegistration>;
+	return defineExtension({ name: `${WORKER_EXTENSION_PREFIX}pi-background`, tools: [start, log, wait, cancel], sections: [backgroundSection] }) as Extension<ToolRegistration>;
 }
