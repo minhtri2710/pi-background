@@ -538,6 +538,38 @@ test("a worker starts a job, reads its output and exit status, and cancels a run
   }
 });
 
+test("a worker's wait parks while the job runs, keeps its first deadline, and returns the result when the job ends or the timeout passes", async () => {
+  // The harness parks and reruns are not run here: execute is called directly with the api a rerun would get.
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { handlers } = load(() => {});
+    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "waiter", getSessionFile: () => undefined } } as any;
+    handlers.session_start({}, ctx);
+    const extension = workerExtensions().find((item) => item.name === "workers.ext.pi-background")!;
+    const worker: Record<string, any> = Object.fromEntries(extension.tools!.map((tool: any) => [tool.name, tool]));
+    let clock = 1_000_000;
+    const wait = (args: object, checkpoint?: unknown) => worker["pi-background-wait"].execute(args, { env: { cwd }, now: () => clock, checkpoint }, {});
+    const started = await worker["pi-background"].execute({ command: "sleep 1; echo finished" }, { env: { cwd } }, {});
+    const jobId = started.structuredOutput.jobId;
+
+    const park = await wait({ jobId, timeout: 60 });
+    assert.deepEqual(park, { kind: "sleep", until: clock + 3000, checkpoint: { deadline: clock + 60_000 } });
+    clock += 59_000;
+    assert.deepEqual(await wait({ jobId, timeout: 60 }, park.checkpoint), { kind: "sleep", until: clock + 1000, checkpoint: { deadline: 1_060_000 } });
+    clock += 1000;
+    const late = await wait({ jobId, timeout: 60 }, park.checkpoint);
+    assert.equal(late.structuredOutput.status, "running");
+    assert.match(late.output[0].text, /Still running after 60s; wait again or cancel/);
+
+    for (;;) { if (jobs().get(jobId).status !== "running") break; await new Promise((resolve) => setTimeout(resolve, 20)); }
+    const done = await wait({ jobId, timeout: 60 }, park.checkpoint);
+    assert.equal(done.structuredOutput.status, "completed");
+    assert.equal(done.structuredOutput.output, "finished\n");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("the worker tools are offered while the extension loads, stay through a reload, and are withdrawn at a real shutdown", async () => {
   const names = () => workerExtensions().filter((item) => item.name === "workers.ext.pi-background").length;
   const { handlers } = load(() => {});
