@@ -639,3 +639,31 @@ test("end to end in a durable harness: a worker's pi-background-wait parks while
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("the main agent lists this session's jobs and reads one's output; another session's job is unknown", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools } = load(() => {});
+    const ctx = (id: string) => ({ cwd, sessionManager: { getSessionId: () => id, getSessionFile: () => undefined } }) as any;
+    assert.equal(tools["pi-background-list"].annotations.readOnlyHint, true);
+    assert.equal(tools["pi-background-log"].annotations.readOnlyHint, true);
+    assert.deepEqual((await tools["pi-background-list"].execute("t", {}, undefined, undefined, ctx("list-a"))).structuredContent, { jobs: [] });
+    const { details } = await tools["pi-background"].execute("t", { command: "echo hello-log", name: "greeter", ...quiet }, undefined, undefined, ctx("list-a"));
+    const listed = await tools["pi-background-list"].execute("t", {}, undefined, undefined, ctx("list-a"));
+    assert.equal(listed.structuredContent.jobs.length, 1);
+    assert.equal(listed.structuredContent.jobs[0].jobId, details.jobId);
+    assert.equal(listed.structuredContent.jobs[0].name, "greeter");
+    assert.match(listed.content[0].text, new RegExp(details.jobId));
+    assert.deepEqual((await tools["pi-background-list"].execute("t", {}, undefined, undefined, ctx("list-b"))).structuredContent, { jobs: [] });
+    await settled(details.jobId);
+    const log = await tools["pi-background-log"].execute("t", { jobId: details.jobId }, undefined, undefined, ctx("list-a"));
+    assert.match(log.content[0].text, /hello-log/);
+    assert.match(log.content[0].text, /untrusted command data/);
+    assert.equal(log.structuredContent.status, "completed");
+    assert.equal(log.structuredContent.exitCode, 0);
+    await assert.rejects(tools["pi-background-log"].execute("t", { jobId: details.jobId }, undefined, undefined, ctx("list-b")), /Unknown background job/);
+    await assert.rejects(tools["pi-background-log"].execute("t", { jobId: "bg-nope" }, undefined, undefined, ctx("list-a")), /Unknown background job/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
