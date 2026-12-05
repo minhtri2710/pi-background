@@ -584,3 +584,58 @@ test("the worker tools are offered while the extension loads, stay through a rel
   await handlers.session_shutdown({ reason: "quit" });
   assert.equal(names(), 0);
 });
+
+test("end to end in a durable harness: a worker's pi-background-wait parks while its job runs, is woken when it ends, and does not block the worker's other tool call", { timeout: 60_000 }, async () => {
+  const { Harness, createRegistry } = await import("@earendil-works/pi-durable");
+  const { openNodeSqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite/node");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { NodeExecutionEnv } = await import("@earendil-works/pi-durable/env/node");
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const dir = await mkdtemp(join(tmpdir(), "bg-e2e-"));
+  const { handlers } = load(() => {});
+  const ctx = { cwd: dir, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "e2e", getSessionFile: () => undefined } } as any;
+  handlers.session_start({}, ctx);
+  let harness: Awaited<ReturnType<typeof Harness.open>> | undefined;
+  try {
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const registry = createRegistry();
+    const extension = workerExtensions().find((item) => item.name === "workers.ext.pi-background")!;
+    registry.install(extension);
+    harness = await Harness.open(await openNodeSqliteStorage(join(dir, "e2e.sqlite")), { models: () => models, registry, env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? dir }) }, BACKGROUND_CONTEXT);
+    harness.resume();
+    // The job id exists only in the first tool result: the later turns read it from the transcript.
+    const jobIdOf = (context: { messages: any[] }) => /bg-[0-9a-f-]{36}/.exec(JSON.stringify(context.messages))![0];
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("pi-background", { command: "sleep 2; echo e2e-done" }), { stopReason: "toolUse" }),
+      (context) => {
+        const jobId = jobIdOf(context as any);
+        return fauxAssistantMessage([fauxToolCall("pi-background-wait", { jobId, timeout: 30 }), fauxToolCall("pi-background-log", { jobId })], { stopReason: "toolUse" });
+      },
+      fauxAssistantMessage("done"),
+    ]);
+    const model = faux.getModel();
+    const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [extension] } }, BACKGROUND_CONTEXT);
+    const started = Date.now();
+    const submission = await worker.submit({ type: "input", content: "run the job and wait for it" }, BACKGROUND_CONTEXT);
+    const outcome = await submission.wait(BACKGROUND_CONTEXT);
+    assert.equal(outcome.status, "done");
+    const elapsed = Date.now() - started;
+
+    const messages = (await worker.context(BACKGROUND_CONTEXT)).messages as any[];
+    const results = messages.filter((message) => message.role === "toolResult");
+    const resultOf = (name: string) => results.find((message) => message.toolName === name);
+    const waited = resultOf("pi-background-wait"), logged = resultOf("pi-background-log");
+    assert.match(JSON.stringify(waited.content), /e2e-done/);
+    assert.match(waited.content[0].text, /completed \(exit code 0\)/);
+    assert.ok(elapsed >= 2000 && elapsed < 30_000, `the wait ended after the job (2s) and before its timeout (30s): ${elapsed}ms`);
+    assert.match(JSON.stringify(logged.content), /running/, "the log call ran while the job was still running");
+    // The context lists results in call order; the timestamps say when each was recorded.
+    assert.ok(logged.timestamp < waited.timestamp && logged.durationMs < 1000 && waited.durationMs >= 2000, "the parked wait did not hold back the other call's result");
+  } finally {
+    await harness?.close(BACKGROUND_CONTEXT);
+    await handlers.session_shutdown({ reason: "quit" });
+    await rm(dir, { recursive: true, force: true });
+  }
+});
