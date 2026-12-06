@@ -10,7 +10,7 @@
   "dependencies": {
     "@earendil-works/chord": "1.8.0",
     "@earendil-works/pi-durable": "1.8.0",
-    "@minhtri2710/pi-durable-shared": "^2.5.0"
+    "@minhtri2710/pi-durable-shared": "^3.0.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.8.0",
@@ -23,8 +23,9 @@
     ]
   },
   "scripts": {
-    "test": "node --test *.test.ts",
-    "typecheck": "tsc -p ."
+    "test": "npm run lint:state && node --test *.test.ts",
+    "typecheck": "tsc -p .",
+    "lint:state": "pi-lint-state"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.8.0",
