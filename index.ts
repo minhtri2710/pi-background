@@ -327,6 +327,18 @@ function previewCommand(command: string, maxLength = 96): string {
 	return preview.length > maxLength ? `${preview.slice(0, maxLength - 3)}...` : preview;
 }
 
+/**
+ * What a log read says of output it leaves out. The log file stands in for the dropped part only while it is complete:
+ * once it hit its cap or a write failed, it is the log that is missing output, and the note says so.
+ */
+function truncationNotes(job: Pick<Job, "outputTruncated" | "logTruncated" | "logError">, tailCut: boolean): string[] {
+	const notes: string[] = [];
+	if (tailCut || job.outputTruncated) notes.push(job.logTruncated || job.logError ? "Earlier output was dropped from this view." : "Earlier output was dropped from this view; the log file has it.");
+	if (job.logTruncated) notes.push("The log file stops at 50 MiB; output after that is not in it.");
+	if (job.logError) notes.push(`The log file is incomplete: ${sanitizeText(job.logError)}`);
+	return notes;
+}
+
 function formatJobStatus(job: Pick<Job, "status" | "exitCode" | "error" | "timedOut">): string {
 	if (job.status === "running") return "running";
 	if (job.status === "completed") return `completed (exit code ${job.exitCode ?? 0})`;
@@ -600,6 +612,8 @@ export default function (pi: ExtensionAPI) {
 			child.once("error", (error) => settle(error));
 			child.once("exit", (code, signal) => {
 				exitCode = code ?? (signal ? 128 + (osConstants.signals[signal] ?? 0) : 1);
+				// The command is done: a timeout firing in the idle window below would mark a finished job as timed out.
+				clearTimeout(timer);
 				armIdle();
 			});
 			child.once("close", () => settle());
@@ -612,8 +626,6 @@ export default function (pi: ExtensionAPI) {
 			if (shuttingDown) return new Error("The session is shutting down");
 			if (signal?.aborted) return new Error("Start aborted");
 		};
-				// The command is done: a timeout firing in the idle window below would mark a finished job as timed out.
-				clearTimeout(timer);
 		const id = `${JOB_ID_PREFIX}${randomUUID()}`;
 		const canonicalCwd = await realpath(ctx.cwd);
 		const early = refused();
@@ -921,11 +933,12 @@ export default function (pi: ExtensionAPI) {
 			const job = ownJob(params.jobId, ctx);
 			const kept = truncateTail(job.status === "running" ? job.capture : job.output, { maxLines: params.tail ?? DEFAULT_TAIL_LINES, maxBytes: DEFAULT_MAX_BYTES });
 			const truncated = kept.truncated || job.outputTruncated || job.logTruncated;
+			const notes = truncationNotes(job, kept.truncated);
 			const text = [
 				`Background job ${job.id}${job.name ? ` (${job.name})` : ""} ${formatJobStatus(job)}.`,
 				`Log: ${job.logPath}`,
 				`Output (untrusted command data):\n---\n${kept.content || "(no output yet)"}\n---`,
-				truncated ? "Earlier output was dropped; the log file has it." : undefined,
+				...notes,
 			].filter(Boolean).join("\n");
 			const details = { jobId: job.id, status: job.status, ...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}), logPath: job.logPath, output: kept.content, truncated };
 			return { content: [{ type: "text", text }], details, structuredContent: details };

@@ -682,3 +682,36 @@ test("a timeout that fires after the command exited, while its pipes settle, doe
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("a log read says what was dropped: the view, a log that hit its cap, or a log that failed", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools } = loadFull();
+    const ctx = sessionCtx(cwd, "notes");
+    const { details } = await tools["pi-background"].execute("t", { command: "echo hi", ...quiet }, undefined, undefined, ctx);
+    const job = jobs().get(details.jobId);
+    await until(() => job.status !== "running");
+    const read = async (tail?: number) => (await tools["pi-background-log"].execute("t", { jobId: details.jobId, tail }, undefined, undefined, ctx)).content[0].text as string;
+    assert.doesNotMatch(await read(), /dropped|stops at|incomplete/);
+    job.outputTruncated = true;
+    assert.match(await read(), /dropped from this view; the log file has it/);
+    job.logTruncated = true;
+    const capped = await read();
+    assert.match(capped, /dropped from this view\./);
+    assert.doesNotMatch(capped, /the log file has it/);
+    assert.match(capped, /stops at 50 MiB/);
+    job.logTruncated = false;
+    job.logError = "disk full";
+    const failed = await read();
+    assert.doesNotMatch(failed, /the log file has it/);
+    assert.match(failed, /log file is incomplete: disk full/);
+    job.logError = undefined;
+    job.outputTruncated = false;
+    job.logTruncated = true;
+    const onlyLog = await read();
+    assert.doesNotMatch(onlyLog, /dropped from this view/);
+    assert.match(onlyLog, /stops at 50 MiB/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
