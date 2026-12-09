@@ -667,3 +667,18 @@ test("the main agent lists this session's jobs and reads one's output; another s
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("a timeout that fires after the command exited, while its pipes settle, does not fail a finished job", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { tools } = loadFull();
+    const ctx = sessionCtx(cwd, "late-timeout");
+    // The shell exits at once; a background loop keeps the pipe busy for about 0.6s, so the job settles well after its 0.25s timeout.
+    const { details } = await tools["pi-background"].execute("t", { command: "(for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 0.05; echo tick; done) & exit 0", timeout: 0.25, ...quiet }, undefined, undefined, ctx);
+    const job = jobs().get(details.jobId);
+    await until(() => job.status !== "running");
+    assert.deepEqual([job.status, job.timedOut, job.exitCode], ["completed", false, 0]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

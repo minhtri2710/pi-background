@@ -612,6 +612,8 @@ export default function (pi: ExtensionAPI) {
 			if (shuttingDown) return new Error("The session is shutting down");
 			if (signal?.aborted) return new Error("Start aborted");
 		};
+				// The command is done: a timeout firing in the idle window below would mark a finished job as timed out.
+				clearTimeout(timer);
 		const id = `${JOB_ID_PREFIX}${randomUUID()}`;
 		const canonicalCwd = await realpath(ctx.cwd);
 		const early = refused();
