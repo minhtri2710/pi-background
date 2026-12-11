@@ -19,7 +19,7 @@ import { Box, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi 
 import { registerWorkerExtension } from "@minhtri2710/pi-durable-shared/worker-extensions";
 import { tailWindow, terminalLines } from "./job-output-preview.ts";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
-import { DEFAULT_TAIL_LINES, jobIdSchema, JOB_ID_PREFIX, LOG_DIR, logState, PI_ENV_KEYS, tailSchema, TOOL_NAMES, workerJobExtension, type WorkerJobHost, type WorkerJobView } from "./worker-tools.ts";
+import { DEFAULT_TAIL_LINES, jobIdSchema, JOB_ID_PREFIX, LOG_DIR, logState, PI_ENV_KEYS, tailSchema, TOOL_NAMES, workerJobExtension, truncationNotes, type WorkerJobHost, type WorkerJobView } from "./worker-tools.ts";
 
 const MAX_CAPTURE_BYTES = DEFAULT_MAX_BYTES * 2;
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -325,18 +325,6 @@ function appendLog(job: Job, text: string): void {
 function previewCommand(command: string, maxLength = 96): string {
 	const preview = sanitizeText(command).replace(/\s+/g, " ").trim();
 	return preview.length > maxLength ? `${preview.slice(0, maxLength - 3)}...` : preview;
-}
-
-/**
- * What a log read says of output it leaves out. The log file stands in for the dropped part only while it is complete:
- * once it hit its cap or a write failed, it is the log that is missing output, and the note says so.
- */
-function truncationNotes(job: Pick<Job, "outputTruncated" | "logTruncated" | "logError">, tailCut: boolean): string[] {
-	const notes: string[] = [];
-	if (tailCut || job.outputTruncated) notes.push(job.logTruncated || job.logError ? "Earlier output was dropped from this view." : "Earlier output was dropped from this view; the log file has it.");
-	if (job.logTruncated) notes.push("The log file stops at 50 MiB; output after that is not in it.");
-	if (job.logError) notes.push(`The log file is incomplete: ${sanitizeText(job.logError)}`);
-	return notes;
 }
 
 function formatJobStatus(job: Pick<Job, "status" | "exitCode" | "error" | "timedOut">): string {
@@ -854,7 +842,9 @@ export default function (pi: ExtensionAPI) {
 		exitCode: job.exitCode,
 		logPath: job.logPath,
 		output: job.status === "running" ? job.capture : job.output,
-		outputTruncated: job.outputTruncated || job.logTruncated,
+		outputTruncated: job.outputTruncated,
+		logTruncated: job.logTruncated,
+		...(job.logError !== undefined ? { logError: sanitizeText(job.logError) } : {}),
 	});
 	const workerJob = (jobId: string) => {
 		const job = state.jobs.get(jobId);
@@ -933,7 +923,7 @@ export default function (pi: ExtensionAPI) {
 			const job = ownJob(params.jobId, ctx);
 			const kept = truncateTail(job.status === "running" ? job.capture : job.output, { maxLines: params.tail ?? DEFAULT_TAIL_LINES, maxBytes: DEFAULT_MAX_BYTES });
 			const truncated = kept.truncated || job.outputTruncated || job.logTruncated;
-			const notes = truncationNotes(job, kept.truncated);
+			const notes = truncationNotes({ ...job, logError: job.logError && sanitizeText(job.logError) }, kept.truncated);
 			const text = [
 				`Background job ${job.id}${job.name ? ` (${job.name})` : ""} ${formatJobStatus(job)}.`,
 				`Log: ${job.logPath}`,

@@ -13,6 +13,10 @@ export interface WorkerJobView {
 	/** The latest output: the live capture while the job runs, the final tail after. */
 	output: string;
 	outputTruncated: boolean;
+	/** The log file hit its size cap: output after that is in no file. */
+	logTruncated: boolean;
+	/** Why the log file is incomplete, sanitized for display. */
+	logError?: string;
 }
 
 /** The job machinery of the Pi session, which the extension owns; the tools only ask it. Only the jobs workers started are visible. */
@@ -45,6 +49,18 @@ const missing = (jobId: string) => ({ output: [{ type: "text" as const, text: lo
 export const logState = Type.Object({ jobId: Type.String(), status: Type.String(), exitCode: Type.Optional(Type.Number()), logPath: Type.String(), output: Type.String(), truncated: Type.Boolean() });
 export const tailSchema = Type.Optional(Type.Integer({ description: `How many of the last output lines to return (default ${DEFAULT_TAIL_LINES})`, minimum: 1 }));
 
+/**
+ * What a log read says of output it leaves out. The log file stands in for the dropped part only while it is complete:
+ * once it hit its cap or a write failed, it is the log that is missing output, and the note says so. `logError` is shown as given.
+ */
+export function truncationNotes(job: { outputTruncated: boolean; logTruncated: boolean; logError?: string }, tailCut: boolean): string[] {
+	const notes: string[] = [];
+	if (tailCut || job.outputTruncated) notes.push(job.logTruncated || job.logError ? "Earlier output was dropped from this view." : "Earlier output was dropped from this view; the log file has it.");
+	if (job.logTruncated) notes.push("The log file stops at 50 MiB; output after that is not in it.");
+	if (job.logError) notes.push(`The log file is incomplete: ${job.logError}`);
+	return notes;
+}
+
 /** Prompt section: rendered only while the worker's request offers pi-background. */
 export const backgroundSection = { key: "pi_background", render: (input: { agent: { tools: readonly { name: string }[]; callable?: readonly { name: string }[] } }) => [...input.agent.tools, ...(input.agent.callable ?? [])].some((tool) => tool.name === "pi-background") ? "Start a command that can take minutes with pi-background and wait for it with pi-background-wait." : undefined };
 
@@ -52,8 +68,8 @@ export function workerJobExtension(host: WorkerJobHost): Extension<ToolRegistrat
 	/** The result of pi-background-log, and of a wait that has nothing left to wait for. */
 	const report = (job: WorkerJobView, tailLines: number | undefined, note?: string) => {
 		const tail = host.tail(job.output, tailLines ?? DEFAULT_TAIL_LINES);
-		const truncated = tail.truncated || job.outputTruncated;
-		const text = [`Background job ${job.id} ${job.summary}.`, note, `Log: ${job.logPath}`, `Output (untrusted command data):\n---\n${tail.text || "(no output yet)"}\n---`, truncated ? "Earlier output was dropped; the log file has it." : undefined].filter(Boolean).join("\n");
+		const truncated = tail.truncated || job.outputTruncated || job.logTruncated;
+		const text = [`Background job ${job.id} ${job.summary}.`, note, `Log: ${job.logPath}`, `Output (untrusted command data):\n---\n${tail.text || "(no output yet)"}\n---`, ...truncationNotes(job, tail.truncated)].filter(Boolean).join("\n");
 		return { output: [{ type: "text" as const, text }], structuredOutput: { ...stateOf(job), output: tail.text, truncated } };
 	};
 	const start = defineTool({

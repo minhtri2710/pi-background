@@ -715,3 +715,37 @@ test("a log read says what was dropped: the view, a log that hit its cap, or a l
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("a worker's log read says what was dropped: the view, a log that hit its cap, or a log that failed", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-"));
+  try {
+    const { handlers } = loadFull();
+    handlers.session_start({}, sessionCtx(cwd, "worker-notes"));
+    const extension = workerExtensions().find((item) => item.name === "workers.ext.pi-background")!;
+    const worker: Record<string, any> = Object.fromEntries(extension.tools!.map((tool: any) => [tool.name, tool]));
+    const started = await worker["pi-background"].execute({ command: "echo hi" }, { env: { cwd } }, {});
+    const job = await settled(started.structuredOutput.jobId);
+    const read = async () => { const result = await worker["pi-background-log"].execute({ jobId: job.id }, { env: { cwd } }, {}); return { text: result.output[0].text as string, truncated: result.structuredOutput.truncated as boolean }; };
+    assert.deepEqual(await read().then(({ text, truncated }) => [/dropped|stops at|incomplete/.test(text), truncated]), [false, false]);
+    job.outputTruncated = true;
+    assert.match((await read()).text, /dropped from this view; the log file has it/);
+    job.logTruncated = true;
+    const capped = await read();
+    assert.doesNotMatch(capped.text, /the log file has it/);
+    assert.match(capped.text, /stops at 50 MiB/);
+    job.outputTruncated = false;
+    const onlyLog = await read();
+    assert.doesNotMatch(onlyLog.text, /dropped from this view/);
+    assert.equal(onlyLog.truncated, true);
+    job.logTruncated = false;
+    job.outputTruncated = true;
+    job.logError = "disk\u001b[31m full";
+    const failed = await read();
+    assert.doesNotMatch(failed.text, /the log file has it/);
+    assert.match(failed.text, /log file is incomplete: disk\[31m full/);
+    await handlers.session_shutdown({ reason: "quit" });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
