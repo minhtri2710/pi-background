@@ -208,6 +208,7 @@ function terminate(job: Job): Promise<void> {
 	signalGroup(pid, "SIGTERM");
 	const deadline = Date.now() + KILL_GRACE_MS;
 	return new Promise((resolve) => {
+		// Unref'd: a Pi exiting meanwhile kills the group from its exit handler, so the check need not hold the process open.
 		const check = setInterval(() => {
 			const alive = groupAlive(pid);
 			if (alive && Date.now() < deadline) return;
@@ -220,6 +221,7 @@ function terminate(job: Job): Promise<void> {
 			}
 			resolve();
 		}, 50);
+		check.unref?.();
 	});
 }
 
@@ -573,6 +575,7 @@ export default function (pi: ExtensionAPI) {
 				job.timedOut = true;
 				void (job.stopping ??= terminate(job));
 			}, timeout * 1000);
+			timer?.unref?.();
 			let exitCode: number | undefined;
 			let idle: ReturnType<typeof setTimeout> | undefined;
 			let settled = false;
