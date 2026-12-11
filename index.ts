@@ -29,6 +29,8 @@ const MAX_LOG_BYTES = 50 * 1024 * 1024;
 const KILL_GRACE_MS = 2000;
 const LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const JOB_MESSAGE_TYPE = "background-bash";
+/** How long after a reload this instance's worker tools stay registered: a next instance replaces them sooner; none does when the reload disabled pi-background. */
+export const RELOAD_GRACE_MS = 5_000;
 
 const backgroundBashSchema = Type.Object({
 	command: Type.String({ description: "Shell command to run in the background" }),
@@ -347,6 +349,7 @@ export default function (pi: ExtensionAPI) {
 	let activeSessionId: string | undefined;
 	let activeCtx: ExtensionContext | undefined;
 	let unregisterWorkerTools: (() => void) | undefined;
+	let withdrawTimer: ReturnType<typeof setTimeout> | undefined;
 	let shuttingDown = false;
 
 	const updateStatus = () => {
@@ -867,9 +870,11 @@ export default function (pi: ExtensionAPI) {
 		},
 		tail: (output, lines) => { const kept = truncateTail(output, { maxLines: lines, maxBytes: DEFAULT_MAX_BYTES }); return { text: kept.content, truncated: kept.truncated }; },
 	};
-	// Registered at load, and again by each session start: a shutdown that is no reload withdraws the tools.
+	// Registered at load, and again by each session start: a shutdown that is no reload withdraws the tools. A reload withdraws
+	// them after RELOAD_GRACE_MS, which leaves a next instance's registration in place and removes them when the reload disabled pi-background.
 	const workerExtension = workerJobExtension(workerJobs);
-	const offerWorkerTools = () => { unregisterWorkerTools ??= registerWorkerExtension(workerExtension); };
+	const withdrawWorkerTools = () => { clearTimeout(withdrawTimer); withdrawTimer = undefined; unregisterWorkerTools?.(); unregisterWorkerTools = undefined; };
+	const offerWorkerTools = () => { clearTimeout(withdrawTimer); withdrawTimer = undefined; unregisterWorkerTools ??= registerWorkerExtension(workerExtension); };
 	offerWorkerTools();
 
 	const sessionJobs = (sessionId: string) =>
@@ -1088,7 +1093,8 @@ export default function (pi: ExtensionAPI) {
 		activeUi = undefined;
 		activeSessionId = undefined;
 		activeCtx = undefined;
-		if (event.reason !== "reload") { unregisterWorkerTools?.(); unregisterWorkerTools = undefined; }
+		if (event.reason !== "reload") withdrawWorkerTools();
+		else { clearTimeout(withdrawTimer); withdrawTimer = setTimeout(withdrawWorkerTools, RELOAD_GRACE_MS); withdrawTimer.unref?.(); }
 		if (state.runtime?.updateStatus === updateStatus) state.runtime = undefined;
 		// Pi may exit right after this: wait out the grace and log close (bounded) so a command ignoring SIGTERM is still killed.
 		await Promise.allSettled(stopping);

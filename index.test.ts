@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { workerExtensions } from "@minhtri2710/pi-durable-shared/worker-extensions";
-import background from "./index.ts";
+import background, { RELOAD_GRACE_MS } from "./index.ts";
 
 test("pi-background-cancel stops a running job of this session and refuses another session's", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
@@ -583,6 +583,21 @@ test("the worker tools are offered while the extension loads, stay through a rel
   assert.equal(names(), 1);
   await handlers.session_shutdown({ reason: "quit" });
   assert.equal(names(), 0);
+});
+
+test("after a reload the worker tools are withdrawn unless a next instance registered its own", async (t) => {
+  const registered = () => workerExtensions().filter((item) => item.name === "workers.ext.pi-background");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const old = load(() => {});
+  await old.handlers.session_shutdown({ reason: "reload" });
+  const next = load(() => {});
+  const replacement = registered()[0];
+  t.mock.timers.tick(RELOAD_GRACE_MS);
+  assert.deepEqual(registered(), [replacement], "the old instance's timer leaves the replacement");
+  await next.handlers.session_shutdown({ reason: "reload" });
+  assert.equal(registered().length, 1, "the tools stay through the grace");
+  t.mock.timers.tick(RELOAD_GRACE_MS);
+  assert.equal(registered().length, 0, "no instance followed the reload: the tools are withdrawn");
 });
 
 test("end to end in a durable harness: a worker's pi-background-wait parks while its job runs, is woken when it ends, and does not block the worker's other tool call", { timeout: 60_000 }, async () => {
