@@ -655,6 +655,55 @@ test("end to end in a durable harness: a worker's pi-background-wait parks while
   }
 });
 
+test("in a durable harness, a worker's wait and log of output near the result limit keep both the job header and the output's end", { timeout: 60_000 }, async () => {
+  const { Harness, createRegistry, MemoryStorage } = await import("@earendil-works/pi-durable");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { NodeExecutionEnv } = await import("@earendil-works/pi-durable/env/node");
+  const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+  const dir = await mkdtemp(join(tmpdir(), "bg-limit-"));
+  const { handlers } = load(() => {});
+  handlers.session_start({}, sessionCtx(dir, "limit"));
+  let harness: Awaited<ReturnType<typeof Harness.open>> | undefined;
+  try {
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const registry = createRegistry();
+    const extension = workerExtensions().find((item) => item.name === "workers.ext.pi-background")!;
+    registry.install(extension);
+    harness = await Harness.open(new MemoryStorage(), { models: () => models, registry, env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? dir }) }, BACKGROUND_CONTEXT);
+    harness.resume();
+    const jobIdOf = (context: { messages: any[] }) => /bg-[0-9a-f-]{36}/.exec(JSON.stringify(context.messages))![0];
+    // One 51,200-byte line that ends in the failure, then many short lines: the byte limit and the line limit.
+    const command = "head -c 51195 /dev/zero | tr '\\0' x; echo ERROR-AT-END; seq 1 3000; echo LAST-LINE-FAILED; exit 7";
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("pi-background", { command: "head -c 51195 /dev/zero | tr '\\0' x; echo ERROR-AT-END; exit 7" }), { stopReason: "toolUse" }),
+      (context) => fauxAssistantMessage(fauxToolCall("pi-background-wait", { jobId: jobIdOf(context as any), timeout: 30 }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("pi-background", { command }), { stopReason: "toolUse" }),
+      (context) => { const ids = [...JSON.stringify((context as any).messages).matchAll(/bg-[0-9a-f-]{36}/g)].map((match) => match[0]); return fauxAssistantMessage(fauxToolCall("pi-background-wait", { jobId: ids.at(-1)!, timeout: 30, tail: 5000 }), { stopReason: "toolUse" }); },
+      (context) => { const ids = [...JSON.stringify((context as any).messages).matchAll(/bg-[0-9a-f-]{36}/g)].map((match) => match[0]); return fauxAssistantMessage(fauxToolCall("pi-background-log", { jobId: ids.at(-1)!, tail: 5000 }), { stopReason: "toolUse" }); },
+      fauxAssistantMessage("done"),
+    ]);
+    const model = faux.getModel();
+    const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id }, extensions: [extension] } }, BACKGROUND_CONTEXT);
+    const outcome = await (await worker.submit({ type: "input", content: "run the jobs" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    assert.equal(outcome.status, "done");
+    const results = ((await worker.context(BACKGROUND_CONTEXT)).messages as any[]).filter((message) => message.role === "toolResult" && message.toolName !== "pi-background");
+    assert.equal(results.length, 3);
+    for (const [result, end] of [[results[0], "ERROR-AT-END"], [results[1], "LAST-LINE-FAILED"], [results[2], "LAST-LINE-FAILED"]] as const) {
+      const text = result.content.map((item: any) => item.text).join("\n");
+      assert.match(text, /Background job bg-[0-9a-f-]{36} failed \(exit code 7\)/, `${result.toolName} keeps the header`);
+      assert.match(text, /Log: .*\.log/);
+      assert.match(text, new RegExp(`${end}\n---`), `${result.toolName} keeps the end of the output`);
+      assert.doesNotMatch(text, /<harness>/, `${result.toolName} needs no truncation by the harness`);
+    }
+  } finally {
+    await harness?.close(BACKGROUND_CONTEXT);
+    await handlers.session_shutdown({ reason: "quit" });
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("the main agent lists this session's jobs and reads one's output; another session's job is unknown", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {

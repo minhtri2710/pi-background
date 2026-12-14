@@ -873,7 +873,7 @@ export default function (pi: ExtensionAPI) {
 			if (stopping) { await stopping; await job.finished; }
 			return workerView(job);
 		},
-		tail: (output, lines) => { const kept = truncateTail(output, { maxLines: lines, maxBytes: DEFAULT_MAX_BYTES }); return { text: kept.content, truncated: kept.truncated }; },
+		tail: (output, limits) => { const kept = truncateTail(output, limits); return { text: kept.content, truncated: kept.truncated }; },
 	};
 	// Registered at load, and again by each session start: a shutdown that is no reload withdraws the tools. A reload withdraws
 	// them after RELOAD_GRACE_MS, which leaves a next instance's registration in place and removes them when the reload disabled pi-background.

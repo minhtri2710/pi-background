@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import { defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 import { WORKER_EXTENSION_PREFIX } from "@minhtri2710/pi-durable-shared/worker-extensions";
 
 /** What a worker's job tool sees of a job. */
@@ -25,11 +26,13 @@ export interface WorkerJobHost {
 	view(jobId: string): WorkerJobView | undefined;
 	/** Stops a running job and returns once its status and log are final. */
 	cancel(jobId: string): Promise<WorkerJobView | undefined>;
-	/** The last `lines` lines of `view.output`, within the size limit a tool result keeps. */
-	tail(output: string, lines: number): { text: string; truncated: boolean };
+	/** The end of `view.output`: at most `maxLines` lines and `maxBytes` UTF-8 bytes. */
+	tail(output: string, limits: { maxLines: number; maxBytes: number }): { text: string; truncated: boolean };
 }
 
 export const DEFAULT_TAIL_LINES = 100;
+/** What the Harness keeps of a log or wait result; the tools declare it, and a report fits in it whole, so the Harness never cuts the job header or the output's end. */
+const RESULT_LIMITS = { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES } as const;
 /** A job id is "bg-" and a UUID; its log is <id>.log in .pi/tasks under the session's directory. */
 export const JOB_ID_PREFIX = "bg-";
 export const LOG_DIR = [".pi", "tasks"] as const;
@@ -67,9 +70,16 @@ export const backgroundSection = { key: "pi_background", render: (input: { agent
 export function workerJobExtension(host: WorkerJobHost): Extension<ToolRegistration> {
 	/** The result of pi-background-log, and of a wait that has nothing left to wait for. */
 	const report = (job: WorkerJobView, tailLines: number | undefined, note?: string) => {
-		const tail = host.tail(job.output, tailLines ?? DEFAULT_TAIL_LINES);
+		const render = (output: string, tailCut: boolean) => [`Background job ${job.id} ${job.summary}.`, note, `Log: ${job.logPath}`, `Output (untrusted command data):\n---\n${output}\n---`, ...truncationNotes(job, tailCut)].filter(Boolean).join("\n");
+		// The tail gets what the rest leaves of the result limits, the rest measured with the most notes it can get. The
+		// empty output stands on a line of its own, which the tail's first line takes; a trailing newline adds one more.
+		const rest = render("", true);
+		const tail = host.tail(job.output, {
+			maxLines: Math.max(0, Math.min(tailLines ?? DEFAULT_TAIL_LINES, RESULT_LIMITS.maxLines - rest.split("\n").length)),
+			maxBytes: Math.max(0, RESULT_LIMITS.maxBytes - Buffer.byteLength(rest)),
+		});
 		const truncated = tail.truncated || job.outputTruncated || job.logTruncated;
-		const text = [`Background job ${job.id} ${job.summary}.`, note, `Log: ${job.logPath}`, `Output (untrusted command data):\n---\n${tail.text || "(no output yet)"}\n---`, ...truncationNotes(job, tail.truncated)].filter(Boolean).join("\n");
+		const text = render(tail.text || "(no output yet)", tail.truncated);
 		return { output: [{ type: "text" as const, text }], structuredOutput: { ...stateOf(job), output: tail.text, truncated } };
 	};
 	const start = defineTool({
@@ -97,6 +107,7 @@ export function workerJobExtension(host: WorkerJobHost): Extension<ToolRegistrat
 			tail: tailSchema,
 		}),
 		structuredOutputSchema: logState,
+		outputLimits: RESULT_LIMITS,
 		replay: "safe",
 		async execute(args) {
 			const job = host.view(args.jobId);
@@ -112,6 +123,7 @@ export function workerJobExtension(host: WorkerJobHost): Extension<ToolRegistrat
 			tail: tailSchema,
 		}),
 		structuredOutputSchema: logState,
+		outputLimits: RESULT_LIMITS,
 		replay: "safe",
 		async execute(args, api) {
 			const job = host.view(args.jobId);
