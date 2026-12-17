@@ -90,6 +90,7 @@ interface Job {
 	error?: string;
 	output: string;
 	capture: string;
+	captureBytes: number;
 	outputTruncated: boolean;
 	timedOut: boolean;
 	cancelRequested: boolean;
@@ -277,13 +278,14 @@ function validateTimeout(timeout: number | undefined): void {
 function appendCapture(job: Job, text: string): void {
 	if (!text) return;
 	job.capture += text;
-	// Trimmed once it holds twice the cap, so a full buffer is not re-encoded on every chunk.
-	if (job.capture.length * 3 <= MAX_CAPTURE_BYTES * 2 || Buffer.byteLength(job.capture) <= MAX_CAPTURE_BYTES * 2) return;
+	job.captureBytes += Buffer.byteLength(text);
+	if (job.captureBytes <= MAX_CAPTURE_BYTES * 2) return;
 	const bytes = Buffer.from(job.capture, "utf8");
 
 	let start = bytes.length - MAX_CAPTURE_BYTES;
 	while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
 	job.capture = bytes.subarray(start).toString("utf8");
+	job.captureBytes = bytes.length - start;
 	job.outputTruncated = true;
 }
 
@@ -524,6 +526,7 @@ export default function (pi: ExtensionAPI) {
 		job.outputTruncated ||= truncated.truncated;
 		// Only `output` is read from now on: the capture buffer is not kept beside it.
 		job.capture = "";
+		job.captureBytes = 0;
 		await job.logQueue;
 		await job.logHandle?.close().catch((error: unknown) => {
 			job.logError ||= error instanceof Error ? error.message : String(error);
@@ -644,6 +647,7 @@ export default function (pi: ExtensionAPI) {
 			status: "running",
 			output: "",
 			capture: "",
+			captureBytes: 0,
 			outputTruncated: false,
 			timedOut: false,
 			cancelRequested: false,
