@@ -813,3 +813,144 @@ test("a worker's log read says what was dropped: the view, a log that hit its ca
   }
 });
 
+const bashCtx = (cwd: string, id: string) => sessionCtx(cwd, id, { model: { provider: "p", id: "m" } });
+const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+
+test("bash: a command that ends within its timeout returns what Pi's bash returns, truncated output and failures included", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-bash-"));
+  try {
+    const { tools } = loadFull();
+    const ctx = bashCtx(cwd, "same");
+    const { createBashToolDefinition } = await import("@earendil-works/pi-coding-agent");
+    const pi = createBashToolDefinition(cwd);
+    const strip = (result: any) => ({ ...result, structuredContent: { ...result.structuredContent, wall_time_seconds: 0 } });
+    for (const command of ["echo out; echo err >&2; echo $PI_SESSION_ID $PI_MODEL", "echo partial; exit 3", "true"]) {
+      assert.deepEqual(strip(await tools.bash.execute("t", { command }, undefined, undefined, ctx)), strip(await pi.execute("t", { command }, undefined, undefined, ctx)), command);
+    }
+    const ours = await tools.bash.execute("t", { command: "seq 1 5000" }, undefined, undefined, ctx);
+    const theirs: any = await pi.execute("t", { command: "seq 1 5000" }, undefined, undefined, ctx);
+    assert.deepEqual(ours.details.truncation, theirs.details.truncation);
+    assert.equal(await readFile(ours.details.fullOutputPath, "utf8"), await readFile(theirs.details.fullOutputPath, "utf8"));
+    assert.deepEqual(strip(ours), strip({ ...theirs, details: { ...theirs.details, fullOutputPath: ours.details.fullOutputPath }, content: [{ type: "text", text: theirs.content[0].text.replace(theirs.details.fullOutputPath, ours.details.fullOutputPath) }] }));
+    await assert.rejects(tools.bash.execute("t", { command: "true" }, undefined, undefined, { ...ctx, cwd: join(cwd, "missing") }), /Working directory does not exist/);
+    assert.equal([...jobs().values()].filter((job: any) => job.sessionId === "same").length, 0, "a finished call leaves no job");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("bash: a command past its timeout moves to the background, keeps running, and its completion arrives as a job's", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-bash-"));
+  try {
+    const sent: any[] = [];
+    const { tools, handlers } = loadFull(sent);
+    const ctx = bashCtx(cwd, "moved");
+    handlers.session_start({}, ctx);
+    const abort = new AbortController();
+    const begun = Date.now();
+    const result = await tools.bash.execute("t", { command: "echo before; sleep 1.5; echo after; touch done", timeout: 0.5 }, abort.signal, undefined, ctx);
+    assert.ok(Date.now() - begun < 1400, `returned after ${Date.now() - begun}ms`);
+    const jobId = result.structuredContent.background_job_id;
+    assert.match(jobId, /^bg-/);
+    assert.equal(result.isError, undefined);
+    assert.equal(result.structuredContent.exit_code, undefined);
+    assert.match(result.structuredContent.output, /before/);
+    assert.match(result.content[0].text, new RegExp(`^before\\n\\n\\n\\[Still running after 0.5 seconds: moved to the background as job ${jobId}[\\s\\S]*pi-background-cancel`));
+    // An Esc later in the turn no longer reaches a command that moved.
+    abort.abort();
+    const listed = await tools["pi-background-list"].execute("t", {}, undefined, undefined, ctx);
+    assert.deepEqual(listed.details.jobs.map((job: any) => [job.jobId, job.status]), [[jobId, "running"]]);
+    const job = await settled(jobId);
+    assert.deepEqual([job.status, job.exitCode], ["completed", 0]);
+    await access(join(cwd, "done"));
+    await until(() => sent.length === 1);
+    const [message, options] = sent[0];
+    assert.deepEqual([message.details.jobId, message.details.command], [jobId, "echo before; sleep 1.5; echo after; touch done"]);
+    assert.match(message.content, /before\nafter/);
+    assert.deepEqual(options, { deliverAs: "steer", triggerTurn: true });
+    assert.equal(await readFile(result.structuredContent.background_log_path, "utf8"), "before\nafter\n");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("bash: Esc kills the whole tree of a call that waits, and a session shutdown kills a command that moved", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-bash-"));
+  try {
+    const sent: any[] = [];
+    const { tools, handlers } = loadFull(sent);
+    const ctx = bashCtx(cwd, "esc");
+    handlers.session_start({}, ctx);
+    const abort = new AbortController();
+    const call = tools.bash.execute("t", { command: "sleep 30 & echo $! > child; echo waiting; sleep 30" }, abort.signal, undefined, ctx);
+    await until(() => [...jobs().values()].some((job: any) => job.sessionId === "esc" && job.capture.includes("waiting")));
+    abort.abort();
+    await assert.rejects(call, /waiting\n\n\nCommand aborted/);
+    const child = Number(await readFile(join(cwd, "child"), "utf8"));
+    await until(() => gone(child));
+    const moved = await tools.bash.execute("t", { command: "sleep 30 & echo $! > child2; sleep 30", timeout: 0.3 }, undefined, undefined, ctx);
+    const child2 = Number(await readFile(join(cwd, "child2"), "utf8"));
+    await handlers.session_shutdown({ type: "session_shutdown", reason: "quit" });
+    assert.equal((await settled(moved.structuredContent.background_job_id)).status, "cancelled");
+    await until(() => gone(child2));
+    assert.equal(sent.length, 1, "only the moved job leaves a stopped notice");
+    assert.equal(sent[0][0].details.jobId, moved.structuredContent.background_job_id);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("bash: a server or a subshell started with & outlives the call, and its writes after the call do not kill it", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-bash-"));
+  try {
+    const { tools } = loadFull();
+    const ctx = bashCtx(cwd, "amp");
+    const late = await tools.bash.execute("t", { command: "(sleep 0.5; echo late; touch F) & echo started" }, undefined, undefined, ctx);
+    assert.deepEqual([late.content[0].text, late.structuredContent.exit_code], ["started\n", 0]);
+    await until(() => [...jobs().values()].every((job: any) => job.sessionId !== "amp"));
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await access(join(cwd, "F"));
+    const { createServer } = await import("node:net");
+    const port = await new Promise<number>((resolve) => { const probe = createServer().listen(0, "127.0.0.1", () => { const { port } = probe.address() as any; probe.close(() => resolve(port)); }); });
+    const served = await tools.bash.execute("t", { command: `python3 -u -m http.server ${port} --bind 127.0.0.1 & echo $! > server; sleep 1` }, undefined, undefined, ctx);
+    assert.equal(served.structuredContent.exit_code, 0);
+    const server = Number(await readFile(join(cwd, "server"), "utf8"));
+    try {
+      // Each request makes the server write a log line to the pipe it inherited from the call.
+      for (let i = 0; i < 3; i++) {
+        assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      assert.equal(gone(server), false);
+    } finally {
+      process.kill(server, "SIGKILL");
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("bash: the default timeout comes from pi-background.json and applies only when the call gives none; a bad value throws", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-bash-"));
+  const agentDir = await mkdtemp(join(tmpdir(), "bg-agent-"));
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    assert.match(loadFull().tools.bash.description, /120 seconds when none is given/);
+    await writeFile(join(agentDir, "pi-background.json"), JSON.stringify({ bashTimeout: 0.3 }));
+    const { tools } = loadFull();
+    assert.match(tools.bash.description, /0\.3 seconds when none is given/);
+    const ctx = bashCtx(cwd, "default");
+    const defaulted = await tools.bash.execute("t", { command: "sleep 1; echo done" }, undefined, undefined, ctx);
+    assert.match(defaulted.structuredContent.background_job_id, /^bg-/);
+    const given = await tools.bash.execute("t", { command: "sleep 1; echo done" , timeout: 5 }, undefined, undefined, ctx);
+    assert.deepEqual([given.content[0].text, given.structuredContent.exit_code, given.structuredContent.background_job_id], ["done\n", 0, undefined]);
+    await settled(defaulted.structuredContent.background_job_id);
+    await writeFile(join(agentDir, "pi-background.json"), JSON.stringify({ bashTimeout: "2m" }));
+    assert.throws(() => loadFull(), /pi-background\.json: bashTimeout must be a number/);
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = saved;
+    await rm(cwd, { recursive: true, force: true });
+    await rm(agentDir, { recursive: true, force: true });
+  }
+});
