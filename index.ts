@@ -30,6 +30,7 @@ const MAX_CAPTURE_BYTES = DEFAULT_MAX_BYTES * 2;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 const MAX_RETAINED_JOBS = 100;
+const WORKER_PRUNE_GRACE_MS = 30_000;
 const MAX_LOG_BYTES = 50 * 1024 * 1024;
 const KILL_GRACE_MS = 2000;
 const LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -418,8 +419,8 @@ export default function (pi: ExtensionAPI) {
 			`Background job ${job.id}${job.name ? ` (${job.name})` : ""} ${formatJobStatus(job)}.`,
 			job.description ? `Description: ${job.description}` : undefined,
 			`Command: ${job.command}`,
-			`Working directory: ${job.cwd}`,
-			`Log: ${job.logPath}${job.logTruncated ? " (truncated at 50 MiB)" : ""}`,
+			`Working directory: ${sanitizeText(job.cwd)}`,
+			`Log: ${sanitizeText(job.logPath)}${job.logTruncated ? " (truncated at 50 MiB)" : ""}`,
 			job.logError ? `Could not persist full log: ${job.logError}` : undefined,
 			`Output (untrusted command data):\n---\n${output}\n---`,
 			job.outputTruncated ? "Output was truncated to the latest 50KB/2000 lines." : undefined,
@@ -455,7 +456,7 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						`Background job ${job.id}${job.name ? ` (${job.name})` : ""} is still running after ${formatDuration(job)}.`,
 						`Command: ${job.command}`,
-						`Log: ${job.logPath}`,
+						`Log: ${sanitizeText(job.logPath)}`,
 						`Latest output (untrusted command data):\n---\n${tail}\n---`,
 						"Its completion still arrives on its own; cancel it with pi-background-cancel if it is stuck.",
 					].join("\n"),
@@ -498,7 +499,7 @@ export default function (pi: ExtensionAPI) {
 					content: [
 						`Background job ${job.id}${job.name ? ` (${job.name})` : ""} was stopped after ${formatDuration(job)}: ${why} while it ran. It did not finish; run it again if it is still needed.`,
 						`Command: ${job.command}`,
-						`Log: ${job.logPath}`,
+						`Log: ${sanitizeText(job.logPath)}`,
 						`Latest output (untrusted command data):\n---\n${tail || "(no output yet)"}\n---`,
 					].join("\n"),
 					display: job.notifyOnCompletion,
@@ -514,10 +515,13 @@ export default function (pi: ExtensionAPI) {
 	state.runtime = { sessionId: "", updateStatus, sendCompletion, sendWake };
 
 	// A finished job whose completion was not delivered yet stays, so its session can still receive it.
+	// Finished worker jobs stay for WORKER_PRUNE_GRACE_MS so the worker's poll can read them.
 	const pruneFinishedJobs = () => {
 		if (state.jobs.size <= MAX_RETAINED_JOBS) return;
+		const now = Date.now();
 		for (const [id, job] of state.jobs) {
 			if (state.jobs.size <= MAX_RETAINED_JOBS) break;
+			if (job.worker && job.finishedAt !== undefined && now - job.finishedAt < WORKER_PRUNE_GRACE_MS) continue;
 			if (job.completionReady && (job.completionSent || !job.announceOnFinish || (!job.notifyOnCompletion && !job.triggerOnCompletion))) {
 				state.jobs.delete(id);
 				void rm(job.logPath, { force: true }).catch(() => {});
@@ -630,6 +634,7 @@ export default function (pi: ExtensionAPI) {
 			const armIdle = () => {
 				clearTimeout(idle);
 				idle = setTimeout(() => { if (!paused) settle(); }, 100);
+				idle.unref?.();
 			};
 			const onData = (stream: 0 | 1) => (data: Buffer) => {
 				if (exitCode !== undefined) armIdle();
@@ -887,16 +892,22 @@ export default function (pi: ExtensionAPI) {
 			const early = refusal();
 			if (early) throw early;
 			const { sessionManager, model, thinkingLevel } = ctx;
-			const job = createJob({ command: display }, { cwd, sessionManager, model, thinkingLevel }, await realpath(cwd), false, true);
+			const canonicalCwd = await realpath(cwd);
+			if (signal?.aborted) throw new Error("aborted");
+			const late = refusal();
+			if (late) throw late;
+			const job = createJob({ command: display }, { cwd, sessionManager, model, thinkingLevel }, canonicalCwd, false, true);
 			job.onRaw = onData;
 			let outcome: "waiting" | "moving" | "exited" | "moved" = "waiting";
 			return new Promise((resolve, reject) => {
+				let timer: ReturnType<typeof setTimeout> | undefined;
 				const onAbort = () => {
+					clearTimeout(timer);
 					if (outcome === "exited" || outcome === "moved" || job.pid === undefined) return;
 					job.cancelRequested = true;
 					killGroup(job.pid);
 				};
-				const timer = setTimeout(async () => {
+				timer = setTimeout(async () => {
 					const stopped = () => signal?.aborted || job.cancelRequested || shuttingDown;
 					if (outcome !== "waiting" || stopped()) return;
 					outcome = "moving";
@@ -919,6 +930,7 @@ export default function (pi: ExtensionAPI) {
 					moved.job = job;
 					resolve({ exitCode: 0 });
 				}, timeoutSeconds * 1000);
+				timer.unref?.();
 				signal?.addEventListener("abort", onAbort, { once: true });
 				launch(job, command, env ?? process.env, undefined).then(
 					(exitCode) => {
@@ -979,15 +991,23 @@ export default function (pi: ExtensionAPI) {
 				const job = moved.job;
 				if (!job) return result;
 				const note = [
-					`[Still running after ${timeout} seconds: moved to the background as job ${job.id}, not killed. Its output so far is above; its completion arrives as a message on its own, so do not poll it or run it again. Read its latest output with pi-background-log (jobId ${job.id}) and stop it with pi-background-cancel. Log: ${job.logPath}`,
-					job.logError ? `Could not create the log: ${sanitizeText(job.logError)}` : undefined,
+					`[Still running after ${timeout} seconds: moved to the background as job ${job.id}, not killed. Its output so far is above; its completion arrives as a message on its own, so do not poll it or run it again. Read its latest output with pi-background-log (jobId ${job.id}) and stop it with pi-background-cancel`,
+					job.logError ? `Could not create the log: ${sanitizeText(job.logError)}` : `Log: ${sanitizeText(job.logPath)}`,
 				].filter(Boolean).join(". ") + "]";
 				const at = result.content.findIndex((block) => block.type === "text");
 				const content = at < 0
 					? [...result.content, { type: "text" as const, text: note }]
 					: result.content.map((block, index) => (index === at && block.type === "text" ? { ...block, text: `${block.text}\n\n${note}` } : block));
 				const { exit_code: _code, ...structured } = result.structuredContent as Record<string, unknown>;
-				return { ...result, content, structuredContent: { ...structured, background_job_id: job.id, background_log_path: job.logPath } };
+				return {
+					...result,
+					content,
+					structuredContent: {
+						...structured,
+						background_job_id: job.id,
+						...(job.logError ? {} : { background_log_path: job.logPath }),
+					},
+				};
 			},
 		});
 	}
@@ -1012,7 +1032,7 @@ export default function (pi: ExtensionAPI) {
 			await stopping;
 			await job.finished;
 			const details = { jobId: job.id, status: job.status };
-			return { content: [{ type: "text", text: `${job.status === "cancelled" ? "Cancelled" : "Job ended before the cancel took effect:"} background job ${job.id}${job.name ? ` (${job.name})` : ""}. Log: ${job.logPath}` }], details, structuredContent: details };
+			return { content: [{ type: "text", text: `${job.status === "cancelled" ? "Cancelled" : "Job ended before the cancel took effect:"} background job ${job.id}${job.name ? ` (${job.name})` : ""}. Log: ${sanitizeText(job.logPath)}` }], details, structuredContent: details };
 		},
 	});
 
@@ -1085,7 +1105,7 @@ export default function (pi: ExtensionAPI) {
 				...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
 				logPath: job.logPath,
 			}));
-			const lines = own.map((job) => `${job.id}${job.name ? ` (${job.name})` : ""} ${formatJobStatus(job)} · ${job.logPath}`);
+			const lines = own.map((job) => `${job.id}${job.name ? ` (${job.name})` : ""} ${formatJobStatus(job)} · ${sanitizeText(job.logPath)}`);
 			const details = { jobs };
 			return { content: [{ type: "text", text: lines.join("\n") || "No background jobs in this session." }], details, structuredContent: details };
 		},
@@ -1109,7 +1129,7 @@ export default function (pi: ExtensionAPI) {
 			const notes = truncationNotes({ ...job, logError: job.logError && sanitizeText(job.logError) }, kept.truncated);
 			const text = [
 				`Background job ${job.id}${job.name ? ` (${job.name})` : ""} ${formatJobStatus(job)}.`,
-				`Log: ${job.logPath}`,
+				`Log: ${sanitizeText(job.logPath)}`,
 				`Output (untrusted command data):\n---\n${kept.content || "(no output yet)"}\n---`,
 				...notes,
 			].filter(Boolean).join("\n");
@@ -1135,6 +1155,7 @@ export default function (pi: ExtensionAPI) {
 				let scroll = 0;
 				// Running output changes without an event the pane can hook, so redraw on a short tick.
 				const timer = setInterval(() => tui.requestRender(), 250);
+				timer.unref?.();
 
 				const selectedJob = (list: Job[]) => list.find((job) => job.id === selectedId) ?? list[0];
 				const move = (delta: number) => {

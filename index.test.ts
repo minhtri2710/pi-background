@@ -841,17 +841,22 @@ test("bash: a command that ends within its timeout returns what Pi's bash return
 
 test("bash: a command past its timeout moves to the background, keeps running, and its completion arrives as a job's", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "bg-bash-"));
+  let jobId: string | undefined;
+  let tools: Record<string, any> | undefined;
+  let ctx: any;
   try {
     const sent: any[] = [];
-    const { tools, handlers } = loadFull(sent);
-    const ctx = bashCtx(cwd, "moved");
+    const loaded = loadFull(sent);
+    tools = loaded.tools;
+    const { handlers } = loaded;
+    ctx = bashCtx(cwd, "moved");
     handlers.session_start({}, ctx);
     const abort = new AbortController();
     const begun = Date.now();
     const result = await tools.bash.execute("t", { command: "echo before; sleep 1.5; echo after; touch done", timeout: 0.5 }, abort.signal, undefined, ctx);
+    jobId = result.structuredContent.background_job_id;
     assert.ok(Date.now() - begun < 1400, `returned after ${Date.now() - begun}ms`);
-    const jobId = result.structuredContent.background_job_id;
-    assert.match(jobId, /^bg-/);
+    assert.match(jobId!, /^bg-/);
     assert.equal(result.isError, undefined);
     assert.equal(result.structuredContent.exit_code, undefined);
     assert.match(result.structuredContent.output, /before/);
@@ -860,7 +865,7 @@ test("bash: a command past its timeout moves to the background, keeps running, a
     abort.abort();
     const listed = await tools["pi-background-list"].execute("t", {}, undefined, undefined, ctx);
     assert.deepEqual(listed.details.jobs.map((job: any) => [job.jobId, job.status]), [[jobId, "running"]]);
-    const job = await settled(jobId);
+    const job = await settled(jobId!);
     assert.deepEqual([job.status, job.exitCode], ["completed", 0]);
     await access(join(cwd, "done"));
     await until(() => sent.length === 1);
@@ -870,6 +875,10 @@ test("bash: a command past its timeout moves to the background, keeps running, a
     assert.deepEqual(options, { deliverAs: "steer", triggerTurn: true });
     assert.equal(await readFile(result.structuredContent.background_log_path, "utf8"), "before\nafter\n");
   } finally {
+    if (jobId && tools && ctx) {
+      await tools["pi-background-cancel"].execute("t", { jobId }, undefined, undefined, ctx).catch(() => {});
+      await settled(jobId).catch(() => {});
+    }
     await rm(cwd, { recursive: true, force: true });
   }
 });
@@ -952,5 +961,79 @@ test("bash: the default timeout comes from pi-background.json and applies only w
     if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = saved;
     await rm(cwd, { recursive: true, force: true });
     await rm(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("pruning protects finished worker jobs inside the 30s grace window and prunes them after", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-worker-prune-"));
+  try {
+    jobs().clear();
+    const { tools, handlers } = loadFull();
+    const ctx = bashCtx(cwd, "wp");
+    handlers.session_start({}, ctx);
+    const startTool: any = workerExtensions().find((item) => item.name === "workers.ext.pi-background")!.tools!.find((t: any) => t.name === "pi-background")!;
+    const execApi = { env: { cwd } } as any;
+    const oldWorker = (await startTool.execute({ command: "true" }, execApi, {} as any)).structuredOutput.jobId as string;
+    const freshWorker = (await startTool.execute({ command: "true" }, execApi, {} as any)).structuredOutput.jobId as string;
+    await settled(oldWorker);
+    await settled(freshWorker);
+    jobs().get(oldWorker).finishedAt = Date.now() - 31_000;
+    const quiet = { notifyOnCompletion: false, triggerOnCompletion: false };
+    const filler = await Promise.all(Array.from({ length: 100 }, () => tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx)));
+    for (const { details } of filler) await settled(details.jobId);
+    assert.ok(!jobs().has(oldWorker), "worker job past 30s grace is pruned");
+    assert.ok(jobs().has(freshWorker), "freshly finished worker job stays protected");
+  } finally {
+    jobs().clear();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("bash omits background_log_path on logError, sanitizes logPath text, and aborts after realpath without launching", async () => {
+  const base = await mkdtemp(join(tmpdir(), "bg-san-"));
+  const bidiCwd = join(base, "dir\u200bname");
+  const badLogCwd = join(base, "badlog");
+  let movedId: string | undefined;
+  let tools: Record<string, any> | undefined;
+  let badCtx: any;
+  try {
+    await mkdir(bidiCwd, { recursive: true });
+    await mkdir(badLogCwd, { recursive: true });
+    await writeFile(join(badLogCwd, ".pi"), "not-a-dir");
+    const sent: any[] = [];
+    const loaded = loadFull(sent);
+    tools = loaded.tools;
+    const { handlers } = loaded;
+    badCtx = bashCtx(badLogCwd, "badlog");
+    handlers.session_start({}, badCtx);
+    const moved = await tools.bash.execute("t", { command: "sleep 1; echo ok", timeout: 0.2 }, undefined, undefined, badCtx);
+    movedId = moved.structuredContent.background_job_id;
+    assert.equal(moved.structuredContent.background_log_path, undefined);
+    assert.match(moved.content[0].text, /Could not create the log/);
+
+    const bidiCtx = bashCtx(bidiCwd, "bidi");
+    handlers.session_start({}, bidiCtx);
+    const started = await tools["pi-background"].execute("t", { command: "echo hi", notifyOnCompletion: true, triggerOnCompletion: true }, undefined, undefined, bidiCtx);
+    await settled(started.details.jobId);
+    const listed = await tools["pi-background-list"].execute("t", {}, undefined, undefined, bidiCtx);
+    assert.ok(!listed.content[0].text.includes("\u200b"));
+    const logged = await tools["pi-background-log"].execute("t", { jobId: started.details.jobId }, undefined, undefined, bidiCtx);
+    assert.ok(!logged.content[0].text.includes("\u200b"));
+    await until(() => sent.some((entry) => entry[0].details.jobId === started.details.jobId));
+    const bidiNotice = sent.find((entry) => entry[0].details.jobId === started.details.jobId)![0];
+    assert.ok(!bidiNotice.content.includes("\u200b"));
+
+    // Abort flipped right after the first check (so access/realpath complete before re-check).
+    let reads = 0;
+    const lateAbort = { get aborted() { return ++reads >= 2; }, addEventListener() {}, removeEventListener() {} } as unknown as AbortSignal;
+    const before = jobs().size;
+    await assert.rejects(tools.bash.execute("t", { command: "echo should-not-run", timeout: 0.2 }, lateAbort, undefined, bidiCtx), /abort/i);
+    assert.equal(jobs().size, before);
+  } finally {
+    if (movedId && tools && badCtx) {
+      await tools["pi-background-cancel"].execute("t", { jobId: movedId }, undefined, undefined, badCtx).catch(() => {});
+      await settled(movedId).catch(() => {});
+    }
+    await rm(base, { recursive: true, force: true });
   }
 });
