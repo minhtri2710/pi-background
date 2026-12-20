@@ -19,9 +19,10 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Box, Text, matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { registerWorkerExtension } from "@minhtri2710/pi-durable-shared/worker-extensions";
 import { readJsonObject } from "@minhtri2710/pi-durable-shared/config-file";
+import { paneFrame } from "@minhtri2710/pi-durable-shared/pane-frame";
 import { tailWindow, terminalLines } from "./job-output-preview.ts";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { reloadGrace } from "@minhtri2710/pi-durable-shared/reload-grace";
@@ -1177,20 +1178,12 @@ export default function (pi: ExtensionAPI) {
 					render(width: number): string[] {
 						const list = sessionJobs(sessionId);
 						const job = selectedJob(list);
-						const inner = Math.max(10, width - 4);
 						const height = Math.max(12, Math.floor(tui.terminal.rows * 0.9));
-						const border = (text: string) => theme.fg("borderAccent", text);
-						const row = (text: string, selected = false) => {
-							const content = truncateToWidth(text, inner, "…", true);
-							return `${border("│")}${selected ? theme.bg("selectedBg", ` ${content} `) : ` ${content} `}${border("│")}`;
-						};
-						const rule = (heading = "") => {
-							const title = truncateToWidth(sanitizeText(heading).replace(/\s+/g, " "), Math.max(1, inner - 1), "…");
-							return border(`├${title ? `─ ${title} ` : ""}${"─".repeat(Math.max(0, inner + 2 - (title ? visibleWidth(title) + 3 : 0)))}┤`);
-						};
+						const frame = paneFrame(width, theme), { inner } = frame;
+						const row = (text: string, selected = false) => frame.row(text, { selected });
+						const rule = (heading = "") => frame.rule(sanitizeText(heading).replace(/\s+/g, " "));
 						const running = list.filter((item) => item.status === "running").length;
-						const title = truncateToWidth(`Background jobs · ${running} running · ${list.length} total`, Math.max(1, inner - 1), "…");
-						const lines = [border(`╭─ ${title} ${"─".repeat(Math.max(0, inner - visibleWidth(title) - 1))}╮`)];
+						const lines = [frame.top(`Background jobs · ${running} running · ${list.length} total`)];
 						if (!job) {
 							lines.push(row(theme.fg("dim", "No background jobs.")));
 						} else {
@@ -1223,7 +1216,7 @@ export default function (pi: ExtensionAPI) {
 							for (const line of hint) lines.push(row(line));
 							if (job.outputTruncated || job.logTruncated) lines.push(row(theme.fg("warning", `Pane shows the latest 50KB; full log: ${sanitizeText(job.logPath)}`)));
 						}
-						lines.push(border(`╰${"─".repeat(inner + 2)}╯`));
+						lines.push(frame.bottom());
 						return lines;
 					},
 					handleInput(data: string): void {
