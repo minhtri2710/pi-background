@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { workerExtensions } from "@minhtri2710/pi-durable-shared/worker-extensions";
-import background, { RELOAD_GRACE_MS } from "./index.ts";
+import { RELOAD_GRACE_MS } from "@minhtri2710/pi-durable-shared/reload-grace";
+import background from "./index.ts";
 
 test("pi-background-cancel stops a running job of this session and refuses another session's", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
