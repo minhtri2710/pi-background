@@ -861,7 +861,9 @@ test("bash: a command that ends within its timeout returns what Pi's bash return
       const content = result.content.map((block: any, index: number) => (index === 0 && block.type === "text" ? { ...block, text: move(block.text) } : block));
       return { ...result, content, structuredContent: { ...result.structuredContent, output: move(result.structuredContent.output) } };
     };
-    assert.deepEqual(stderrLast(strip(await tools.bash.execute("t", { command: mixed }, undefined, undefined, ctx))), stderrLast(strip(await pi.execute("t", { command: mixed }, undefined, undefined, ctx))), mixed);
+    const mixedResults = [strip(await tools.bash.execute("t", { command: mixed }, undefined, undefined, ctx)), strip(await pi.execute("t", { command: mixed }, undefined, undefined, ctx))];
+    for (const result of mixedResults) assert.equal(result.structuredContent.output, result.content[0].text, "the output is the text itself");
+    assert.deepEqual(stderrLast(mixedResults[0]), stderrLast(mixedResults[1]), mixed);
     const ours = await tools.bash.execute("t", { command: "seq 1 5000" }, undefined, undefined, ctx);
     const theirs: any = await pi.execute("t", { command: "seq 1 5000" }, undefined, undefined, ctx);
     assert.deepEqual(ours.details.truncation, theirs.details.truncation);
