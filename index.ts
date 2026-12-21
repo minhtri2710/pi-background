@@ -59,16 +59,18 @@ export default function (pi: ExtensionAPI) {
 				theme.fg("toolTitle", theme.bold("pi-background ")) +
 					theme.fg("accent", previewCommand(args.command ?? "")),
 				0,
+				0,
 			);
 		},
 		renderResult(result, _options, theme, context) {
 			if (context.isError) {
 				const message = result.content.map((part) => (part.type === "text" ? part.text : "")).join(" ");
-				return new Text(theme.fg("error", "✗") + " " + (sanitizeText(message).trim() || "failed to start"), 0);
+				return new Text(theme.fg("error", "✗") + " " + (sanitizeText(message).trim() || "failed to start"), 0, 0);
 			}
 			const details = result.details as StartDetails | undefined;
 			return new Text(
 				`${theme.fg("warning", "⏳")} ${details?.name ?? details?.jobId ?? "background job"} running`,
+				0,
 				0,
 			);
 		},

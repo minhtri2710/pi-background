@@ -217,9 +217,13 @@ test("C1 controls are dropped from output, the start preview survives a missing 
     const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
     const render = (component: any) => component.render(200).join("\n");
     assert.doesNotThrow(() => tools["pi-background"].renderCall({}, theme));
+    assert.equal(tools["pi-background"].renderCall({ command: "echo hi" }, theme).render(200).length, 1);
     const failed = tools["pi-background"].renderResult({ content: [{ type: "text", text: "Invalid timeout" }] }, {}, theme, { isError: true });
+    assert.equal(failed.render(200).length, 1);
     assert.match(render(failed), /Invalid timeout/);
     assert.doesNotMatch(render(failed), /running/);
+    const running = tools["pi-background"].renderResult({ content: [], details: { jobId: "bg-1", status: "running", command: "sleep 1", logPath: "/tmp/x" } }, {}, theme, { isError: false });
+    assert.equal(running.render(200).length, 1);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
