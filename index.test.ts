@@ -842,8 +842,19 @@ test("bash: a command that ends within its timeout returns what Pi's bash return
     const { createBashToolDefinition } = await import("@earendil-works/pi-coding-agent");
     const pi = createBashToolDefinition(cwd);
     const strip = (result: any) => ({ ...result, structuredContent: { ...result.structuredContent, wall_time_seconds: 0 } });
-    for (const command of ["echo out; echo err >&2; echo $PI_SESSION_ID $PI_MODEL", "echo partial; exit 3", "true"]) {
+    for (const command of ["echo partial; exit 3", "true"]) {
       assert.deepEqual(strip(await tools.bash.execute("t", { command }, undefined, undefined, ctx)), strip(await pi.execute("t", { command }, undefined, undefined, ctx)), command);
+    }
+    // Stdout and stderr arrive on two pipes, so the order the kernel delivers them in differs between two runs of the same
+    // command; what each implementation must agree on is each stream's own content and order, and that both streams are kept.
+    const mixed = "echo out; echo err >&2; echo $PI_SESSION_ID $PI_MODEL";
+    for (const bash of [tools.bash, pi]) {
+      const result: any = strip(await bash.execute("t", { command: mixed }, undefined, undefined, ctx));
+      const lines = result.content[0].text.split("\n");
+      assert.deepEqual(lines.filter((line: string) => line !== "err"), ["out", "same m", ""], mixed);
+      assert.equal(lines.filter((line: string) => line === "err").length, 1, "stderr is kept");
+      assert.equal(result.structuredContent.output, lines.slice(0, -1).join("\n") + "\n");
+      assert.deepEqual([result.structuredContent.exit_code, result.structuredContent.truncated], [0, false]);
     }
     const ours = await tools.bash.execute("t", { command: "seq 1 5000" }, undefined, undefined, ctx);
     const theirs: any = await pi.execute("t", { command: "seq 1 5000" }, undefined, undefined, ctx);
