@@ -8,7 +8,7 @@ import { type Jobs } from "./job-manager.ts";
 /** The user's view of jobs: the notice renderer, and the /bg pane with its shortcuts. */
 export function registerJobUi(pi: ExtensionAPI, jobs: Jobs) {
 	const { cancel, sessionJobs } = jobs;
-	pi.registerMessageRenderer<JobMessageDetails>(JOB_MESSAGE_TYPE, (message, { expanded, outputPad }, theme) => {
+	pi.registerMessageRenderer<JobMessageDetails>(JOB_MESSAGE_TYPE, (message, { expanded, outputPad, keyHint }, theme) => {
 		const details = message.details;
 		if (!details) return undefined;
 		const safeName = details.name ? sanitizeText(details.name) : undefined;
@@ -32,6 +32,8 @@ export function registerJobUi(pi: ExtensionAPI, jobs: Jobs) {
 		if (expanded && notice.output) {
 			text += `\n${theme.fg("dim", sanitizeText(notice.output))}`;
 			if (notice.outputTruncated) text += `\n${theme.fg("warning", "(output truncated)")}`;
+		} else if (!expanded && notice.output) {
+			text += `\n${keyHint("app.tools.expand", "to expand")}`;
 		}
 		const box = new Box(outputPad, 1, (value) => theme.bg("customMessageBg", value));
 		box.addChild(new Text(text, 0, 0));
@@ -53,11 +55,23 @@ export function registerJobUi(pi: ExtensionAPI, jobs: Jobs) {
 			(tui, theme, keybindings, done) => {
 				let selectedId = sessionJobs(sessionId)[0]?.id;
 				let scroll = 0;
-				// Running output changes without an event the pane can hook, so redraw on a short tick.
-				const timer = setInterval(() => tui.requestRender(), 250);
-				timer.unref?.();
-
 				const selectedJob = (list: Job[]) => list.find((job) => job.id === selectedId) ?? list[0];
+				const snapshot = (list: Job[], job: Job | undefined) => ({
+					summary: list.map((item) => `${item.id}:${item.status}:${formatDuration(item)}`).join("|"),
+					jobId: job?.id,
+					output: job ? (job.status === "running" ? job.capture : job.output) : undefined,
+					flags: job ? `${Number(job.outputTruncated)}:${Number(job.logTruncated)}:${job.error ?? ""}:${job.exitCode ?? ""}` : "",
+				});
+				let last = snapshot(sessionJobs(sessionId), selectedJob(sessionJobs(sessionId)));
+				// Running output changes without an event the pane can hook, so redraw on a short tick only when state changed.
+				const timer = setInterval(() => {
+					const list = sessionJobs(sessionId);
+					const next = snapshot(list, selectedJob(list));
+					if (next.summary === last.summary && next.jobId === last.jobId && next.output === last.output && next.flags === last.flags) return;
+					last = next;
+					tui.requestRender();
+				}, 250);
+				timer.unref?.();
 				const move = (delta: number) => {
 					const list = sessionJobs(sessionId);
 					const index = list.indexOf(selectedJob(list)!);
@@ -81,6 +95,7 @@ export function registerJobUi(pi: ExtensionAPI, jobs: Jobs) {
 					render(width: number): string[] {
 						const list = sessionJobs(sessionId);
 						const job = selectedJob(list);
+						last = snapshot(list, job);
 						const height = Math.max(12, Math.floor(tui.terminal.rows * 0.9));
 						const frame = paneFrame(width, theme), { inner } = frame;
 						const row = (text: string, selected = false) => frame.row(text, { selected });

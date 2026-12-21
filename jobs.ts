@@ -6,6 +6,7 @@ import { Type, type Static } from "typebox";
 import { DEFAULT_MAX_BYTES, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readJsonObject } from "@minhtri2710/pi-durable-shared/config-file";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
+import { formatElapsed } from "@minhtri2710/pi-durable-shared/status";
 import { JOB_ID_PREFIX } from "./worker-tools.ts";
 
 const MAX_CAPTURE_BYTES = DEFAULT_MAX_BYTES * 2;
@@ -349,6 +350,5 @@ export function formatJobStatus(job: Pick<Job, "status" | "exitCode" | "error" |
 }
 
 export function formatDuration(job: Pick<Job, "startedAt" | "finishedAt">): string {
-	const seconds = Math.max(0, Math.floor(((job.finishedAt ?? Date.now()) - job.startedAt) / 1000));
-	return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
+	return formatElapsed((job.finishedAt ?? Date.now()) - job.startedAt);
 }

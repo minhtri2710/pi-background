@@ -217,9 +217,13 @@ test("C1 controls are dropped from output, the start preview survives a missing 
     const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
     const render = (component: any) => component.render(200).join("\n");
     assert.doesNotThrow(() => tools["pi-background"].renderCall({}, theme));
+    assert.equal(tools["pi-background"].renderCall({ command: "echo hi" }, theme).render(200).length, 1);
     const failed = tools["pi-background"].renderResult({ content: [{ type: "text", text: "Invalid timeout" }] }, {}, theme, { isError: true });
+    assert.equal(failed.render(200).length, 1);
     assert.match(render(failed), /Invalid timeout/);
     assert.doesNotMatch(render(failed), /running/);
+    const running = tools["pi-background"].renderResult({ content: [], details: { jobId: "bg-1", status: "running", command: "sleep 1", logPath: "/tmp/x" } }, {}, theme, { isError: false });
+    assert.equal(running.render(200).length, 1);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -373,11 +377,18 @@ test("a reload stops the jobs that did not ask to survive it, and leaves the one
 test("a failed job's notice shows its exit code, with an error from the command cleaned of control characters", async () => {
   const { renderers } = loadFull();
   const theme = { fg: (_c: string, text: string) => text, bg: (_c: string, text: string) => text, bold: (text: string) => text };
+  const keyHint = (id: string, desc: string) => `<${id}> ${desc}`;
   const notice = { jobId: "bg-1", command: "false", logPath: "/tmp/x\u001b[2Jy.log", logTruncated: false, status: "failed", exitCode: 3, error: "bad\u001b[31m thing", output: "", outputTruncated: false, finishedAt: 1 };
-  const box = renderers["background-bash"]({ details: notice }, { expanded: false, outputPad: 0 }, theme);
+  const box = renderers["background-bash"]({ details: notice }, { expanded: false, outputPad: 0, keyHint }, theme);
   const text = box.render(120).join("\n");
   assert.match(text, /failed \[bg-1\] \(exit code 3\)/);
   assert.ok(!text.includes("\u001b"), JSON.stringify(text));
+  assert.doesNotMatch(text, /to expand/, "no expand hint when there is no output");
+  const collapsed = renderers["background-bash"]({ details: { ...notice, output: "line 1" } }, { expanded: false, outputPad: 0, keyHint }, theme).render(120).join("\n");
+  assert.match(collapsed, /<app\.tools\.expand> to expand/);
+  const expanded = renderers["background-bash"]({ details: { ...notice, output: "line 1" } }, { expanded: true, outputPad: 0, keyHint }, theme).render(120).join("\n");
+  assert.match(expanded, /line 1/);
+  assert.doesNotMatch(expanded, /to expand/);
 });
 
 test("a log directory that is a symlink is refused, and a log stops at 50 MiB while the job keeps its tail", async () => {
@@ -1042,5 +1053,73 @@ test("bash omits background_log_path on logError, sanitizes logPath text, and ab
       await settled(movedId).catch(() => {});
     }
     await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("formatDuration formats seconds, minutes, and hours via formatElapsed", async () => {
+  const { formatDuration } = await import("./jobs.ts");
+  assert.equal(formatDuration({ startedAt: 1000, finishedAt: 46_000 }), "45s");
+  assert.equal(formatDuration({ startedAt: 1000, finishedAt: 193_000 }), "3m12s");
+  assert.equal(formatDuration({ startedAt: 1000, finishedAt: 3_901_000 }), "1h05m");
+  assert.equal(formatDuration({ startedAt: 5000, finishedAt: 1000 }), "0s");
+});
+
+test("/bg pane skips timer redraws while idle and redraws when job output or status changes", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-idle-"));
+  try {
+    const { tools } = loadFull();
+    const ctx = sessionCtx(cwd, "idle-pane", { mode: "tui" });
+    const { details } = await tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx);
+    const job = await settled(details.jobId);
+    let renders = 0;
+    let pane: any;
+    ctx.ui.custom = async (factory: any) => { pane = factory({ terminal: { rows: 30 }, requestRender() { renders++; } }, { fg: (_c: string, text: string) => text, bg: (_c: string, text: string) => text, bold: (text: string) => text }, { getKeys: () => ["x"], matches: () => false }, () => {}); };
+    await tools["/bg"].handler("", ctx);
+    try {
+      pane.render(80);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      assert.equal(renders, 0, "idle finished job triggers no timer redraws");
+      job.output += "updated\n";
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      assert.equal(renders, 1, "changed output triggers one redraw");
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      assert.equal(renders, 1, "steady again triggers no further redraws");
+    } finally { pane.dispose(); }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("bash: when truncated output moves to the background, the still-running note precedes Pi's truncation footer so the renderer shows it once", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-trunc-"));
+  let jobId: string | undefined;
+  let tools: Record<string, any> | undefined;
+  let ctx: any;
+  try {
+    const loaded = loadFull();
+    tools = loaded.tools;
+    ctx = bashCtx(cwd, "trunc-moved");
+    loaded.handlers.session_start({}, ctx);
+    const result = await tools.bash.execute("t", { command: "seq 1 5000; sleep 5", timeout: 0.5 }, undefined, undefined, ctx);
+    jobId = result.structuredContent.background_job_id;
+    assert.ok(result.details?.truncation?.truncated);
+    const fullOutputPath: string = result.details.fullOutputPath;
+    const text: string = result.content[0].text;
+    const noteIndex = text.indexOf(`[Still running after 0.5 seconds: moved to the background as job ${jobId}`);
+    const footerIndex = text.indexOf(`Full output: ${fullOutputPath}`);
+    assert.ok(noteIndex >= 0 && footerIndex > noteIndex, "still-running note precedes Pi's truncation footer");
+    const { createBashToolDefinition, initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    const piBash = createBashToolDefinition(cwd);
+    const rendered = piBash.renderResult!(result, { expanded: true, isPartial: false }, undefined as any, { showImages: false, state: {} } as any);
+    const renderedText = rendered.render(200).join("\n");
+    assert.equal(renderedText.split(fullOutputPath).length - 1, 1, "truncation footer is rendered once");
+    assert.match(renderedText, new RegExp(`Still running after 0\\.5 seconds: moved to the background as job ${jobId}`));
+  } finally {
+    if (jobId && tools && ctx) {
+      await tools["pi-background-cancel"].execute("t", { jobId }, undefined, undefined, ctx).catch(() => {});
+      await settled(jobId).catch(() => {});
+    }
+    await rm(cwd, { recursive: true, force: true });
   }
 });

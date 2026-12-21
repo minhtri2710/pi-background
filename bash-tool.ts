@@ -125,10 +125,21 @@ export function registerBash(pi: ExtensionAPI, jobs: Jobs, session: Session) {
 					`[Still running after ${timeout} seconds: moved to the background as job ${job.id}, not killed. Its output so far is above; its completion arrives as a message on its own, so do not poll it or run it again. Read its latest output with pi-background-log (jobId ${job.id}) and stop it with pi-background-cancel`,
 					job.logError ? `Could not create the log: ${sanitizeText(job.logError)}` : `Log: ${sanitizeText(job.logPath)}`,
 				].filter(Boolean).join(". ") + "]";
+				const details = result.details as { truncation?: { truncated?: boolean }; fullOutputPath?: string; fullOutputError?: string } | undefined;
+				const footerMarker = details?.truncation?.truncated ? details.fullOutputPath ?? details.fullOutputError : undefined;
+				const withNote = (text: string) => {
+					if (footerMarker && text.endsWith("]")) {
+						const footerStart = text.lastIndexOf("\n\n[");
+						if (footerStart !== -1 && text.slice(footerStart).includes(footerMarker)) {
+							return `${text.slice(0, footerStart)}\n\n${note}${text.slice(footerStart)}`;
+						}
+					}
+					return `${text}\n\n${note}`;
+				};
 				const at = result.content.findIndex((block) => block.type === "text");
 				const content = at < 0
 					? [...result.content, { type: "text" as const, text: note }]
-					: result.content.map((block, index) => (index === at && block.type === "text" ? { ...block, text: `${block.text}\n\n${note}` } : block));
+					: result.content.map((block, index) => (index === at && block.type === "text" ? { ...block, text: withNote(block.text) } : block));
 				const { exit_code: _code, ...structured } = result.structuredContent as Record<string, unknown>;
 				return {
 					...result,
