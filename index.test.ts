@@ -842,9 +842,28 @@ test("bash: a command that ends within its timeout returns what Pi's bash return
     const { createBashToolDefinition } = await import("@earendil-works/pi-coding-agent");
     const pi = createBashToolDefinition(cwd);
     const strip = (result: any) => ({ ...result, structuredContent: { ...result.structuredContent, wall_time_seconds: 0 } });
-    for (const command of ["echo out; echo err >&2; echo $PI_SESSION_ID $PI_MODEL", "echo partial; exit 3", "true"]) {
+    for (const command of ["echo partial; exit 3", "true"]) {
       assert.deepEqual(strip(await tools.bash.execute("t", { command }, undefined, undefined, ctx)), strip(await pi.execute("t", { command }, undefined, undefined, ctx)), command);
     }
+    // Stdout and stderr arrive on two pipes, so which of them the kernel delivers first differs between two runs of the same
+    // command. Only that interleaving is normalized, to the one this command writes last: the single stderr line moves to the
+    // end of the text and of the output. Everything else about the two results must match, as for the other commands.
+    const mixed = "echo out; echo err >&2; echo $PI_SESSION_ID $PI_MODEL";
+    const stderrLast = (result: any) => {
+      const move = (text: string) => {
+        const lines = text.split("\n"), at = lines.indexOf("err");
+        assert.notEqual(at, -1, `stderr is kept: ${JSON.stringify(text)}`);
+        assert.equal(lines.lastIndexOf("err"), at, `one stderr line: ${JSON.stringify(text)}`);
+        const kept = lines.filter((_line, index) => index !== at);
+        kept.splice(kept.length - 1, 0, "err");
+        return kept.join("\n");
+      };
+      const content = result.content.map((block: any, index: number) => (index === 0 && block.type === "text" ? { ...block, text: move(block.text) } : block));
+      return { ...result, content, structuredContent: { ...result.structuredContent, output: move(result.structuredContent.output) } };
+    };
+    const mixedResults = [strip(await tools.bash.execute("t", { command: mixed }, undefined, undefined, ctx)), strip(await pi.execute("t", { command: mixed }, undefined, undefined, ctx))];
+    for (const result of mixedResults) assert.equal(result.structuredContent.output, result.content[0].text, "the output is the text itself");
+    assert.deepEqual(stderrLast(mixedResults[0]), stderrLast(mixedResults[1]), mixed);
     const ours = await tools.bash.execute("t", { command: "seq 1 5000" }, undefined, undefined, ctx);
     const theirs: any = await pi.execute("t", { command: "seq 1 5000" }, undefined, undefined, ctx);
     assert.deepEqual(ours.details.truncation, theirs.details.truncation);
