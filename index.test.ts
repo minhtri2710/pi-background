@@ -845,17 +845,23 @@ test("bash: a command that ends within its timeout returns what Pi's bash return
     for (const command of ["echo partial; exit 3", "true"]) {
       assert.deepEqual(strip(await tools.bash.execute("t", { command }, undefined, undefined, ctx)), strip(await pi.execute("t", { command }, undefined, undefined, ctx)), command);
     }
-    // Stdout and stderr arrive on two pipes, so the order the kernel delivers them in differs between two runs of the same
-    // command; what each implementation must agree on is each stream's own content and order, and that both streams are kept.
+    // Stdout and stderr arrive on two pipes, so which of them the kernel delivers first differs between two runs of the same
+    // command. Only that interleaving is normalized, to the one this command writes last: the single stderr line moves to the
+    // end of the text and of the output. Everything else about the two results must match, as for the other commands.
     const mixed = "echo out; echo err >&2; echo $PI_SESSION_ID $PI_MODEL";
-    for (const bash of [tools.bash, pi]) {
-      const result: any = strip(await bash.execute("t", { command: mixed }, undefined, undefined, ctx));
-      const lines = result.content[0].text.split("\n");
-      assert.deepEqual(lines.filter((line: string) => line !== "err"), ["out", "same m", ""], mixed);
-      assert.equal(lines.filter((line: string) => line === "err").length, 1, "stderr is kept");
-      assert.equal(result.structuredContent.output, lines.slice(0, -1).join("\n") + "\n");
-      assert.deepEqual([result.structuredContent.exit_code, result.structuredContent.truncated], [0, false]);
-    }
+    const stderrLast = (result: any) => {
+      const move = (text: string) => {
+        const lines = text.split("\n"), at = lines.indexOf("err");
+        assert.notEqual(at, -1, `stderr is kept: ${JSON.stringify(text)}`);
+        assert.equal(lines.lastIndexOf("err"), at, `one stderr line: ${JSON.stringify(text)}`);
+        const kept = lines.filter((_line, index) => index !== at);
+        kept.splice(kept.length - 1, 0, "err");
+        return kept.join("\n");
+      };
+      const content = result.content.map((block: any, index: number) => (index === 0 && block.type === "text" ? { ...block, text: move(block.text) } : block));
+      return { ...result, content, structuredContent: { ...result.structuredContent, output: move(result.structuredContent.output) } };
+    };
+    assert.deepEqual(stderrLast(strip(await tools.bash.execute("t", { command: mixed }, undefined, undefined, ctx))), stderrLast(strip(await pi.execute("t", { command: mixed }, undefined, undefined, ctx))), mixed);
     const ours = await tools.bash.execute("t", { command: "seq 1 5000" }, undefined, undefined, ctx);
     const theirs: any = await pi.execute("t", { command: "seq 1 5000" }, undefined, undefined, ctx);
     assert.deepEqual(ours.details.truncation, theirs.details.truncation);
