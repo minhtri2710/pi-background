@@ -1056,6 +1056,14 @@ test("bash omits background_log_path on logError, sanitizes logPath text, and ab
   }
 });
 
+test("formatDuration formats seconds, minutes, and hours via formatElapsed", async () => {
+  const { formatDuration } = await import("./jobs.ts");
+  assert.equal(formatDuration({ startedAt: 1000, finishedAt: 46_000 }), "45s");
+  assert.equal(formatDuration({ startedAt: 1000, finishedAt: 193_000 }), "3m12s");
+  assert.equal(formatDuration({ startedAt: 1000, finishedAt: 3_901_000 }), "1h05m");
+  assert.equal(formatDuration({ startedAt: 5000, finishedAt: 1000 }), "0s");
+});
+
 test("/bg pane skips timer redraws while idle and redraws when job output or status changes", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "bg-idle-"));
   try {
