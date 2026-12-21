@@ -1056,6 +1056,32 @@ test("bash omits background_log_path on logError, sanitizes logPath text, and ab
   }
 });
 
+test("/bg pane skips timer redraws while idle and redraws when job output or status changes", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-idle-"));
+  try {
+    const { tools } = loadFull();
+    const ctx = sessionCtx(cwd, "idle-pane", { mode: "tui" });
+    const { details } = await tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx);
+    const job = await settled(details.jobId);
+    let renders = 0;
+    let pane: any;
+    ctx.ui.custom = async (factory: any) => { pane = factory({ terminal: { rows: 30 }, requestRender() { renders++; } }, { fg: (_c: string, text: string) => text, bg: (_c: string, text: string) => text, bold: (text: string) => text }, { getKeys: () => ["x"], matches: () => false }, () => {}); };
+    await tools["/bg"].handler("", ctx);
+    try {
+      pane.render(80);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      assert.equal(renders, 0, "idle finished job triggers no timer redraws");
+      job.output += "updated\n";
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      assert.equal(renders, 1, "changed output triggers one redraw");
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      assert.equal(renders, 1, "steady again triggers no further redraws");
+    } finally { pane.dispose(); }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("bash: when truncated output moves to the background, the still-running note precedes Pi's truncation footer so the renderer shows it once", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "bg-trunc-"));
   let jobId: string | undefined;
