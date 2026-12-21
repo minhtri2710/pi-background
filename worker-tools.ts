@@ -45,7 +45,7 @@ const MAX_WAIT_SECONDS = 3600;
 const POLL_MS = 3000;
 const MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
 export const jobIdSchema = Type.String({ description: `Job id returned by ${TOOL_NAMES.start} (${JOB_ID_PREFIX}...)` });
-const lost = (jobId: string) => `Background job ${jobId}: job not found (lost on restart). Jobs are real processes that do not survive a Pi restart, and a lost job is never rerun; start it again with pi-background if it is still needed.`;
+const lost = (jobId: string) => `Background job ${jobId}: job not found. A job is lost on a Pi restart (jobs are real processes and are never rerun), a finished job's record expires, and worker tools see only the jobs workers started in this session; start it again with pi-background if it is still needed.`;
 export const jobState = Type.Object({ jobId: Type.String(), status: Type.String(), exitCode: Type.Optional(Type.Number()), logPath: Type.String() });
 const stateOf = (job: WorkerJobView) => ({ jobId: job.id, status: job.status, ...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}), logPath: job.logPath });
 const missing = (jobId: string) => ({ output: [{ type: "text" as const, text: lost(jobId) }], isError: true });
@@ -139,14 +139,18 @@ export function workerJobExtension(host: WorkerJobHost): Extension<ToolRegistrat
 	});
 	const cancel = defineTool({
 		name: TOOL_NAMES.cancel,
-		description: "Cancel a running pi-background job, stopping its whole process group. Returns once the job has stopped.",
+		description: "Cancel a running pi-background job, stopping its whole process group. Returns once the job has stopped. A job that already ended is not an error: the result gives its final status. In a codemode script this tool is tools.pi_background_cancel.",
 		parameters: Type.Object({ jobId: jobIdSchema }),
 		structuredOutputSchema: jobState,
 		replay: "safe",
 		async execute(args) {
+			const before = host.view(args.jobId);
+			if (!before) return missing(args.jobId);
+			if (before.status !== "running") return { output: [{ type: "text", text: `Background job ${before.id} already ${before.summary}; nothing to cancel.` }], structuredOutput: stateOf(before) };
 			const job = await host.cancel(args.jobId);
 			if (!job) return missing(args.jobId);
-			return { output: [{ type: "text", text: `Background job ${job.id} ${job.summary}.` }], structuredOutput: stateOf(job) };
+			const text = job.status === "cancelled" ? `Background job ${job.id} ${job.summary}.` : `Background job ${job.id} ended before the cancel took effect: ${job.summary}.`;
+			return { output: [{ type: "text", text }], structuredOutput: stateOf(job) };
 		},
 	});
 	return defineExtension({ name: `${WORKER_EXTENSION_PREFIX}pi-background`, tools: [start, log, wait, cancel], sections: [backgroundSection] }) as Extension<ToolRegistration>;

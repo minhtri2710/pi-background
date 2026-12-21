@@ -15,7 +15,7 @@ test("pi-background-cancel stops a running job of this session and refuses anoth
     const ctx = (id: string) => ({ cwd, sessionManager: { getSessionId: () => id, getSessionFile: () => undefined } }) as any;
     const started = await tools["pi-background"].execute("t", { command: "sleep 30" }, undefined, undefined, ctx("s1"));
     const jobId = started.details.jobId;
-    await assert.rejects(tools["pi-background-cancel"].execute("t", { jobId }, undefined, undefined, ctx("s2")), /Unknown background job/);
+    await assert.rejects(tools["pi-background-cancel"].execute("t", { jobId }, undefined, undefined, ctx("s2")), /Unknown background job .*: not a job of this session/);
     assert.match((await tools["pi-background-cancel"].execute("t", { jobId }, undefined, undefined, ctx("s1"))).content[0].text, /Cancelled/);
     const job = (globalThis as any)[Symbol.for("pi-background.process-state")].jobs.get(jobId);
     while (job.status === "running") await new Promise((resolve) => setTimeout(resolve, 10));
@@ -527,8 +527,14 @@ test("a worker starts a job, reads its output and exit status, and cancels a run
     for (const name of ["pi-background-log", "pi-background-cancel"]) {
       const lost = await call(name, { jobId: "bg-00000000-0000-0000-0000-000000000000" });
       assert.equal(lost.isError, true);
-      assert.match(text(lost), /job not found \(lost on restart\)/);
+      assert.match(text(lost), /job not found\. A job is lost on a Pi restart/);
     }
+    // Cancelling a job that already ended answers with its final status, not an error, and changes nothing.
+    const again = await call("pi-background-cancel", { jobId: started.structuredOutput.jobId });
+    assert.equal(again.isError, undefined);
+    assert.deepEqual(again.structuredOutput, { jobId: started.structuredOutput.jobId, status: "failed", exitCode: 3, logPath: done.structuredOutput.logPath });
+    assert.match(text(again), /already failed \(exit code 3\); nothing to cancel/);
+    assert.match(text(await call("pi-background-cancel", { jobId: slow.structuredOutput.jobId })), /already cancelled; nothing to cancel/);
     assert.deepEqual(sent, [], "a worker polls its jobs: no completion or wake-up reaches the session");
     // The session's own tool does not see a job of its own through a worker tool, and the other way round.
     const own = await load(() => {}).tools["pi-background"].execute("t", { command: "sleep 30" }, undefined, undefined, ctx);
