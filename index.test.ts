@@ -377,11 +377,18 @@ test("a reload stops the jobs that did not ask to survive it, and leaves the one
 test("a failed job's notice shows its exit code, with an error from the command cleaned of control characters", async () => {
   const { renderers } = loadFull();
   const theme = { fg: (_c: string, text: string) => text, bg: (_c: string, text: string) => text, bold: (text: string) => text };
+  const keyHint = (id: string, desc: string) => `<${id}> ${desc}`;
   const notice = { jobId: "bg-1", command: "false", logPath: "/tmp/x\u001b[2Jy.log", logTruncated: false, status: "failed", exitCode: 3, error: "bad\u001b[31m thing", output: "", outputTruncated: false, finishedAt: 1 };
-  const box = renderers["background-bash"]({ details: notice }, { expanded: false, outputPad: 0 }, theme);
+  const box = renderers["background-bash"]({ details: notice }, { expanded: false, outputPad: 0, keyHint }, theme);
   const text = box.render(120).join("\n");
   assert.match(text, /failed \[bg-1\] \(exit code 3\)/);
   assert.ok(!text.includes("\u001b"), JSON.stringify(text));
+  assert.doesNotMatch(text, /to expand/, "no expand hint when there is no output");
+  const collapsed = renderers["background-bash"]({ details: { ...notice, output: "line 1" } }, { expanded: false, outputPad: 0, keyHint }, theme).render(120).join("\n");
+  assert.match(collapsed, /<app\.tools\.expand> to expand/);
+  const expanded = renderers["background-bash"]({ details: { ...notice, output: "line 1" } }, { expanded: true, outputPad: 0, keyHint }, theme).render(120).join("\n");
+  assert.match(expanded, /line 1/);
+  assert.doesNotMatch(expanded, /to expand/);
 });
 
 test("a log directory that is a symlink is refused, and a log stops at 50 MiB while the job keeps its tail", async () => {

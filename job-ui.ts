@@ -8,7 +8,7 @@ import { type Jobs } from "./job-manager.ts";
 /** The user's view of jobs: the notice renderer, and the /bg pane with its shortcuts. */
 export function registerJobUi(pi: ExtensionAPI, jobs: Jobs) {
 	const { cancel, sessionJobs } = jobs;
-	pi.registerMessageRenderer<JobMessageDetails>(JOB_MESSAGE_TYPE, (message, { expanded, outputPad }, theme) => {
+	pi.registerMessageRenderer<JobMessageDetails>(JOB_MESSAGE_TYPE, (message, { expanded, outputPad, keyHint }, theme) => {
 		const details = message.details;
 		if (!details) return undefined;
 		const safeName = details.name ? sanitizeText(details.name) : undefined;
@@ -32,6 +32,8 @@ export function registerJobUi(pi: ExtensionAPI, jobs: Jobs) {
 		if (expanded && notice.output) {
 			text += `\n${theme.fg("dim", sanitizeText(notice.output))}`;
 			if (notice.outputTruncated) text += `\n${theme.fg("warning", "(output truncated)")}`;
+		} else if (!expanded && notice.output) {
+			text += `\n${keyHint("app.tools.expand", "to expand")}`;
 		}
 		const box = new Box(outputPad, 1, (value) => theme.bg("customMessageBg", value));
 		box.addChild(new Text(text, 0, 0));
