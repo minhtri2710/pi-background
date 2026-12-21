@@ -1048,3 +1048,37 @@ test("bash omits background_log_path on logError, sanitizes logPath text, and ab
     await rm(base, { recursive: true, force: true });
   }
 });
+
+test("bash: when truncated output moves to the background, the still-running note precedes Pi's truncation footer so the renderer shows it once", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-trunc-"));
+  let jobId: string | undefined;
+  let tools: Record<string, any> | undefined;
+  let ctx: any;
+  try {
+    const loaded = loadFull();
+    tools = loaded.tools;
+    ctx = bashCtx(cwd, "trunc-moved");
+    loaded.handlers.session_start({}, ctx);
+    const result = await tools.bash.execute("t", { command: "seq 1 5000; sleep 5", timeout: 0.5 }, undefined, undefined, ctx);
+    jobId = result.structuredContent.background_job_id;
+    assert.ok(result.details?.truncation?.truncated);
+    const fullOutputPath: string = result.details.fullOutputPath;
+    const text: string = result.content[0].text;
+    const noteIndex = text.indexOf(`[Still running after 0.5 seconds: moved to the background as job ${jobId}`);
+    const footerIndex = text.indexOf(`Full output: ${fullOutputPath}`);
+    assert.ok(noteIndex >= 0 && footerIndex > noteIndex, "still-running note precedes Pi's truncation footer");
+    const { createBashToolDefinition, initTheme } = await import("@earendil-works/pi-coding-agent");
+    initTheme();
+    const piBash = createBashToolDefinition(cwd);
+    const rendered = piBash.renderResult!(result, { expanded: true, isPartial: false }, undefined as any, { showImages: false, state: {} } as any);
+    const renderedText = rendered.render(200).join("\n");
+    assert.equal(renderedText.split(fullOutputPath).length - 1, 1, "truncation footer is rendered once");
+    assert.match(renderedText, new RegExp(`Still running after 0\\.5 seconds: moved to the background as job ${jobId}`));
+  } finally {
+    if (jobId && tools && ctx) {
+      await tools["pi-background-cancel"].execute("t", { jobId }, undefined, undefined, ctx).catch(() => {});
+      await settled(jobId).catch(() => {});
+    }
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
