@@ -1,28 +1,64 @@
 # pi-background
 
-Background shell jobs for Pi. Starts long-running commands without blocking the agent, saves output to `.pi/tasks/<job-id>.log`, and delivers completion notices or an optional mid-run wake.
+pi-background lets Pi keep working while a long command runs: a test suite, a build, a dev server. You can watch the output, and Pi is told when the command ends.
+
+![The background jobs screen: three jobs, two still running, and the output of the selected test run](docs/images/jobs.png)
+
+## What you can do with it
+
+- **Stop waiting on slow commands.** On macOS and Linux, a command that runs past its time limit (two minutes unless Pi sets another) is not killed. It moves to the background as a *job*, a command that runs on its own.
+- **Ask for a background run.** Pi can start a job at once and carry on with other work.
+- **Watch and cancel.** One screen lists the jobs, follows their output and stops any of them.
+- **Keep the output.** Each job writes to a log file in your project, under `.pi/tasks/`.
 
 ## Install
 
+You need Pi 1.11 or newer, Node 22.18 or newer, and a model you are signed in to.
+
 ```sh
-pi install <path to this directory>
+pi install https://github.com/minhtri2710/pi-background
 ```
 
-## Tools and controls
+Then turn on Pi's code mode, which Pi uses to reach the background tools. Code mode lets the model call tools from short scripts, and it is off by default. Add this to `~/.pi/agent/settings.json`, or add `"+codemode"` to the list if you already have one:
 
-- `bash` (macOS and Linux; Windows keeps Pi's own): Pi's bash tool, with the same description, parameters, output schema, truncation, full-output file, exit codes, `PI_*` environment, `shellPath`/`shellCommandPrefix` settings, streaming and renderers, except for what happens at the timeout. Every call has one: `timeout` when the call gives it, `bashTimeout` of `<agent dir>/pi-background.json` otherwise (seconds, default `120`, read at load; a value that is not a number above 0 stops the extension from loading and names the file). A command still running when it passes is not killed: it becomes a pi-background job, listed by `/bg` and `pi-background-list`, with its output so far and all later output in `.pi/tasks/<job-id>.log`, a completion notice like any job's, and cancel with `pi-background-cancel`. The call returns at once with the output so far, a note naming the job, its log and how to read and cancel it, and `background_job_id`/`background_log_path` in place of `exit_code` in its structured result; it is not an error. Esc on a call that still waits kills the command's whole process group, as Pi's bash does; once moved, the job follows the rules below (killed when its session ends unless reloaded with `surviveReload`, which a moved job does not set). Output pipes stay open and drained after the call returns, so a process the command left running with `&` (a dev server, say) keeps writing without dying of `SIGPIPE`; it lives on outside any job, as with Pi's bash.
+```json
+{ "defaultTools": ["+codemode"] }
+```
 
-- `pi-background`: starts a shell command in its own process group and returns its job id immediately. Supports `name`, `description`, `timeout` (`0.1` to `2147483.647` seconds), `wakeAfter` (wakes the agent once with the latest 4 KB / 40 lines if still running), `notifyOnCompletion` (default `true`), `triggerOnCompletion` (default `true`), and `surviveReload` (default `false`).
-- `pi-background-cancel`: cancels a running job belonging to the current session by sending `SIGTERM` to its process group, then `SIGKILL` after a 2-second grace period (`SIGSTOP` then `SIGKILL` on macOS).
-- `pi-background-list` and `pi-background-log`: read-only. The list shows this session's jobs, running first, with id, name, status and log path; the log (`jobId`, optional `tail` lines, default 100) returns one job's status, exit code and latest output (live while it runs), marked as untrusted command data. Use them for a quick look, not in a polling loop.
-- Durable workers (pi-swarm workers, pi-teamwork tasks, the pi-orchestrator executor) get `pi-background` (`command`, optional `timeout`; returns a job id at once), `pi-background-log` (`jobId`, optional `tail` lines; returns status, exit code and the output tail), `pi-background-wait` (`jobId`, optional `timeout` seconds, default 600, max 3600, and `tail`; parks as a durable sleep without holding a process, then returns what the log tool returns, with a note if the job still runs) and `pi-background-cancel` (`jobId`). They are offered through `registerWorkerExtension` from `@minhtri2710/pi-durable-shared` (>= 3.0.0) when this extension loads, and withdrawn at `session_shutdown`. On `/reload` they stay registered for 5 seconds: the reloaded instance's registration replaces them without a gap, and when the reload disabled pi-background, they are withdrawn once that time passes. They run the same job machinery as the tools above, and a worker's `pi-background` call is gated like `bash` by pi-guards. Nothing wakes a worker when a job ends: it waits with `pi-background-wait`, which parks the call until the job ends or a timeout passes, and peeks with `pi-background-log`. Jobs are real processes of this Pi, so after a restart a worker that asks about a job gets "job not found"; the job is never rerun. Cancelling a job that already ended returns its final status, not an error. A worker sees only the jobs workers started in the current session, and the `/bg` pane lists them with the others.
-- `/bg`, `ctrl+shift+j`, `ctrl+shift+k`: open an interactive pane showing this session's jobs, live output tail, scrolling (`PageUp`/`PageDown`, `Shift+Up`/`Shift+Down`, `G`/`End`), and cancel (`x`). While any job runs, the status bar displays `bg N running · /bg`.
+Restart Pi.
 
-## Storage and safety
+## First job
 
-- Logs are written with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`) inside `<cwd>/.pi/tasks/` (with an automatic `*` `.gitignore`), capped at 50 MiB per log; retained jobs in memory are capped at 100 (finished jobs with undelivered completions are kept until delivered); dropping a job beyond 100 also deletes its log file. Starting a job prunes week-old `bg-*.log` files left behind in `.pi/tasks/`.
-- Each job receives only the current session's `PI_*` environment variables (`PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, `PI_REASONING_LEVEL`) and inherits the rest of Pi's process environment, matching Pi's `bash` tool.
-- Each job's `PATH` starts with `<agent dir>/bin`, where Pi keeps the tools it downloads (`rg`, `fd`), so a job finds the same ones Pi's own tools use. On macOS a cancel stops the job's process group (`SIGSTOP`) before `SIGKILL`, so a shell cannot start its next command in between.
-- Command output is treated as untrusted data and sanitized of control/format characters; running jobs of a session are killed when it ends: Pi exits, the session is switched or forked, or on `/reload` unless `surviveReload: true`. The cancel tool returns once the job has its final status and its log is closed.
+Open Pi in a project and ask:
 
-Run checks with `npm run typecheck && npm test`.
+```text
+Run the tests in the background and tell me when they finish
+```
+
+Type `/bg` to see the job while it runs.
+
+## Commands and keys
+
+| Type or press | What it does |
+| --- | --- |
+| `/bg`, `ctrl+shift+j` or `ctrl+shift+k` | Open the jobs screen |
+| `j`, `k` or arrow keys | Choose a job |
+| Page Up, Page Down | Scroll the output |
+| `G` | Jump back to the newest output |
+| `x` | Cancel the selected job |
+
+## Settings
+
+To change the default of two minutes, put this in `~/.pi/agent/pi-background.json`, with a number of seconds, and restart Pi:
+
+```json
+{ "bashTimeout": 300 }
+```
+
+## Good to know
+
+- **Jobs act with your permissions**, like any command Pi runs.
+- **Jobs end with the session.** Closing Pi or switching sessions stops them.
+- **Windows** keeps Pi's usual handling of slow commands.
+
+Every tool option, the limits and how workers use jobs is in the [reference](docs/reference.md).
