@@ -61,4 +61,4 @@ To change the default of two minutes, put this in `~/.pi/agent/pi-background.jso
 - **Jobs end with the session.** Closing Pi or switching sessions stops them.
 - **Windows** keeps Pi's usual handling of slow commands.
 
-Every tool option, the limits and how workers use jobs is in the [reference](docs/reference.md).
+Every tool option, the limits and how workers use jobs are in the [reference](docs/reference.md).

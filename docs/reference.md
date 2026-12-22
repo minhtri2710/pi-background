@@ -34,7 +34,7 @@ Use them for a quick look, not in a polling loop.
 
 ## Workers
 
-Durable workers (pi-swarm workers, pi-teamwork tasks, the pi-orchestrator executor) get `pi-background` (`command`, optional `timeout`; returns a job id at once), `pi-background-log` (`jobId`, optional `tail` lines; returns status, exit code and the output tail), `pi-background-wait` (`jobId`, optional `timeout` seconds, default 600, max 3600, and `tail`; parks as a durable sleep without holding a process, then returns what the log tool returns, with a note if the job still runs) and `pi-background-cancel` (`jobId`). They are offered through `registerWorkerExtension` from `@minhtri2710/pi-durable-shared` (>= 3.0.0) when this extension loads, and withdrawn at `session_shutdown`.
+Durable workers (pi-swarm workers, pi-teamwork tasks, the pi-orchestrator executor) get `pi-background` (`command`, optional `timeout`; returns a job id at once), `pi-background-log` (`jobId`, optional `tail` lines; returns status, exit code and the output tail), `pi-background-wait` (`jobId`, optional `timeout` seconds, default 600, max 3600, and `tail`; parks as a durable sleep without holding a process, then returns what the log tool returns, with a note if the job still runs) and `pi-background-cancel` (`jobId`). They are offered through `registerWorkerExtension` from `@minhtri2710/pi-durable-shared` when this extension loads, and withdrawn at `session_shutdown`.
 
 On `/reload` they stay registered for 5 seconds: the reloaded instance's registration replaces them without a gap, and when the reload disabled pi-background, they are withdrawn once that time passes. They run the same job machinery as the tools above, and a worker's `pi-background` call is gated like `bash` by pi-guards.
 
