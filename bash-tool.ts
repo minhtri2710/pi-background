@@ -2,17 +2,20 @@ import { access, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { createBashToolDefinition, getAgentDir, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { MAX_TIMEOUT_MS, MAX_TIMEOUT_SECONDS, CONFIG_FILE, readBashTimeout, type Job, killGroup, sanitizeText, appendLog } from "./jobs.ts";
+import { MAX_TIMEOUT_MS, MAX_TIMEOUT_SECONDS, CONFIG_FILE, readBashTimeout, type Job, killGroup, sanitizeText, appendLog, seedLog } from "./jobs.ts";
 import { type Jobs, type Session } from "./job-manager.ts";
+
+type Moved = { job?: Job; seedLog?: ReturnType<typeof seedLog> };
 
 /** Pi's bash tool, with a command past its timeout moved to the background as a job instead of killed. */
 export function registerBash(pi: ExtensionAPI, jobs: Jobs, session: Session) {
 	const { createJob, launch, openLog, refusal, shellSettings, updateStatus } = jobs;
 	/**
 	 * A bash call's command, run as a hidden job: the call waits for it as Pi's bash does, and when the timeout passes first, the
-	 * job gets its log and becomes a normal background job instead of being killed. `moved` names that job once it happened.
+	 * job gets its log and becomes a normal background job instead of being killed. `moved` names that job once it happened, and has
+	 * `seedLog` when the job no longer holds its whole output: the log then begins with the full output Pi's bash saved.
 	 */
-	const bashOperations = (ctx: ExtensionContext, display: string, timeoutSeconds: number, moved: { job?: Job }): BashOperations => ({
+	const bashOperations = (ctx: ExtensionContext, display: string, timeoutSeconds: number, moved: Moved): BashOperations => ({
 		exec: async (command, cwd, { onData, signal, env }) => {
 			if (signal?.aborted) throw new Error("aborted");
 			try {
@@ -54,7 +57,8 @@ export function registerBash(pi: ExtensionAPI, jobs: Jobs, session: Session) {
 					outcome = "moved";
 					signal?.removeEventListener("abort", onAbort);
 					job.onRaw = undefined;
-					appendLog(job, job.capture);
+					if (job.outputTruncated) moved.seedLog = seedLog(job);
+					else appendLog(job, job.capture);
 					job.hidden = false;
 					job.announceOnFinish = true;
 					updateStatus();
@@ -116,9 +120,12 @@ export function registerBash(pi: ExtensionAPI, jobs: Jobs, session: Session) {
 					throw new Error(`Invalid timeout: use a number of seconds above 0 and at most ${MAX_TIMEOUT_SECONDS}`);
 				}
 				const { shellCommandPrefix } = shellSettings();
-				const moved: { job?: Job } = {};
+				const moved: Moved = {};
 				const bash = createBashToolDefinition(ctx.cwd, { commandPrefix: shellCommandPrefix, operations: bashOperations(ctx, params.command, timeout, moved) });
-				const result = await bash.execute(toolCallId, { command: params.command, timeout }, signal, onUpdate, ctx);
+				let fullOutputPath: string | undefined;
+				const result = await bash.execute(toolCallId, { command: params.command, timeout }, signal, onUpdate, ctx)
+					.then((done) => { fullOutputPath = done.details?.fullOutputPath; return done; })
+					.finally(() => moved.seedLog?.(fullOutputPath));
 				const job = moved.job;
 				if (!job) return result;
 				const note = [

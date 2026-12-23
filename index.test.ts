@@ -1142,3 +1142,20 @@ test("bash: when truncated output moves to the background, the still-running not
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("bash: the log of a command that moved keeps the start of a long output, in order with what follows", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-long-"));
+  try {
+    const { tools, handlers } = loadFull();
+    const ctx = bashCtx(cwd, "long-moved");
+    handlers.session_start({}, ctx);
+    const result = await tools.bash.execute("t", { command: "echo é-first; seq 1 90000; sleep 1.5; echo last", timeout: 1 }, undefined, undefined, ctx);
+    const { background_job_id: jobId, background_log_path: logPath } = result.structuredContent;
+    assert.match(await readFile(logPath, "utf8"), /^é-first\n1\n2\n/, "the log has the output so far when the call returns");
+    await jobs().get(jobId).finished;
+    assert.equal(await readFile(logPath, "utf8"), ["é-first", ...Array.from({ length: 90000 }, (_, index) => index + 1), "last", ""].join("\n"));
+    await handlers.session_shutdown({ reason: "quit" });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

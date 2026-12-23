@@ -1,6 +1,7 @@
 /** A background job: its record, process group signals, log and capture buffers, and the text helpers its views share. */
 import { lstat, mkdir, readdir, rm, type FileHandle } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
+import { createReadStream } from "node:fs";
 import { join } from "node:path";
 import { Type, type Static } from "typebox";
 import { DEFAULT_MAX_BYTES, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -297,6 +298,44 @@ export function appendCapture(job: Job, text: string): void {
 const MAX_LOG_PENDING_HIGH = 1024 * 1024;
 const MAX_LOG_PENDING_LOW = 512 * 1024;
 
+async function writeLog(job: Job, bytes: Buffer): Promise<void> {
+	if (!job.logHandle) throw new Error("Log file is not available");
+	const length = Math.min(bytes.length, MAX_LOG_BYTES - job.logBytes);
+	if (length < bytes.length) job.logTruncated = true;
+	let written = 0;
+	while (written < length) {
+		const result = await job.logHandle.write(bytes, written, length - written);
+		if (result.bytesWritten === 0) throw new Error("Could not write background log");
+		written += result.bytesWritten;
+	}
+	job.logBytes += written;
+}
+
+/**
+ * Starts the log with the output in a file that is not known yet; what appendLog gets meanwhile waits behind it. The function
+ * returned takes the file, or undefined when there is none, and settles once it is copied.
+ */
+export function seedLog(job: Job): (path: string | undefined) => Promise<void> {
+	let give!: (path: string | undefined) => void;
+	const source = new Promise<string | undefined>((resolve) => { give = resolve; });
+	const seeded = job.logQueue = job.logQueue
+		.then(async () => {
+			const path = await source;
+			if (job.logError) return;
+			if (path === undefined) throw new Error("The output before the move to the background was not saved");
+			// A character cut at the file's end is finished by the job's own decoder.
+			const decoder = new TextDecoder();
+			for await (const chunk of createReadStream(path)) {
+				await writeLog(job, Buffer.from(sanitizeText(decoder.decode(chunk as Buffer, { stream: true })), "utf8"));
+				if (job.logTruncated) return;
+			}
+		})
+		.catch((error: unknown) => {
+			job.logError = error instanceof Error ? error.message : String(error);
+		});
+	return (path) => { give(path); return seeded; };
+}
+
 export function appendLog(job: Job, text: string): void {
 	if (!text || job.logError || job.logTruncated) return;
 	const bytes = Buffer.from(text, "utf8");
@@ -317,14 +356,7 @@ export function appendLog(job: Job, text: string): void {
 	job.logQueue = job.logQueue
 		.then(async () => {
 			if (job.logError) return;
-			if (!job.logHandle) throw new Error("Log file is not available");
-			let written = 0;
-			while (written < length) {
-				const result = await job.logHandle.write(bytes, written, length - written);
-				if (result.bytesWritten === 0) throw new Error("Could not write background log");
-				written += result.bytesWritten;
-			}
-			job.logBytes += written;
+			await writeLog(job, bytes.subarray(0, length));
 		})
 		.catch((error: unknown) => {
 			job.logError = error instanceof Error ? error.message : String(error);
