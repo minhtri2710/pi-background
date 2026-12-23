@@ -7,7 +7,27 @@ import { constants as osConstants } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, getAgentDir, getShellConfig, SHELL_COMMAND_ENV_VAR, truncateTail, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { JOB_ID_PREFIX, LOG_DIR, PI_ENV_KEYS } from "./worker-tools.ts";
-import { MAX_RETAINED_JOBS, WORKER_PRUNE_GRACE_MS, JOB_MESSAGE_TYPE, type BackgroundBashParams, type JobStatus, type Job, type StartOrigin, type JobNotice, getProcessState, terminate, ensureLogDirectory, sanitizeText, pruneOldLogs, sanitizeLabel, validateTimeout, appendCapture, appendLog, formatJobStatus, formatDuration } from "./jobs.ts";
+import {
+	MAX_RETAINED_JOBS,
+	WORKER_PRUNE_GRACE_MS,
+	JOB_MESSAGE_TYPE,
+	type BackgroundBashParams,
+	type JobStatus,
+	type Job,
+	type StartOrigin,
+	type JobNotice,
+	getProcessState,
+	terminate,
+	ensureLogDirectory,
+	sanitizeText,
+	pruneOldLogs,
+	sanitizeLabel,
+	validateTimeout,
+	appendCapture,
+	appendLog,
+	formatJobStatus,
+	formatDuration
+} from "./jobs.ts";
 
 /** The session a loaded instance serves: set at session_start, cleared at session_shutdown. One per load, never module state. */
 export type Session = { ui?: ExtensionContext["ui"]; sessionId?: string; ctx?: ExtensionContext; shuttingDown: boolean };

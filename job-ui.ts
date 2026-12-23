@@ -120,7 +120,12 @@ export function registerJobUi(pi: ExtensionAPI, jobs: Jobs) {
 							const outputLines = terminalLines(output, inner, height + scroll);
 							// Configurable keys come from the user's keybindings; the hint wraps so a narrow pane keeps every key.
 							const keys = (id: Parameters<typeof keybindings.getKeys>[0]) => keybindings.getKeys(id).join("/");
-							const hintFor = (position: string) => wrapTextWithAnsi(theme.fg("dim", `${position}j/k job · ${keys("tui.select.pageUp")}/${keys("tui.select.pageDown")} scroll · G end · ${job.status === "running" ? "x cancel · " : ""}${keys("tui.select.cancel")} close`), inner);
+							const hintFor = (position: string) =>
+								wrapTextWithAnsi(
+									theme.fg(
+										"dim",
+										`${position}j/k job · ${keys("tui.select.pageUp")}/${keys("tui.select.pageDown")} scroll · G end · ${job.status === "running" ? "x cancel · " : ""}${keys("tui.select.cancel")} close`
+									), inner);
 							// The pane grows with output up to the terminal limit instead of padding a fixed height; the room is
 							// sized with the longest position prefix, so the hint's final wrap never overflows it.
 							const outputHeight = Math.max(3, Math.min(outputLines.length, height - lines.length - 3 - Number(job.outputTruncated || job.logTruncated) - hintFor(`↑${outputLines.length} lines · `).length));

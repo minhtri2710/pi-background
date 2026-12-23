@@ -99,10 +99,13 @@ export function registerBash(pi: ExtensionAPI, jobs: Jobs, session: Session) {
 		const { renderCall: _renderCall, renderResult: _renderResult, ...definition } = piBash;
 		pi.registerTool({
 			...definition,
-			description: `${piBash.description} A command still running after its timeout (${defaultTimeout} seconds when none is given) is not killed: it moves to the background as a pi-background job, and the call returns its output so far with the job id.`,
+			description: `${piBash.description} A command still running after its timeout (${defaultTimeout} seconds when none is given) is not killed: it moves to the background as a pi-background job, and the call\
+ returns its output so far with the job id.`,
 			promptGuidelines: [
 				...(piBash.promptGuidelines ?? []),
-				"A bash command still running after its timeout moves to the background as a pi-background job: its completion arrives as a message on its own. Do not poll it or start it again; read it with pi-background-log and stop it with pi-background-cancel.",
+				"A bash command still running after its timeout moves to the background as a pi-background job: its completion" +
+					" arrives as a message on its own. Do not poll it or start it again; read it with pi-background-log and stop it" +
+					" with pi-background-cancel.",
 			],
 			parameters: Type.Object({
 				command: Type.String({ description: "Shell command to execute" }),
@@ -129,7 +132,8 @@ export function registerBash(pi: ExtensionAPI, jobs: Jobs, session: Session) {
 				const job = moved.job;
 				if (!job) return result;
 				const note = [
-					`[Still running after ${timeout} seconds: moved to the background as job ${job.id}, not killed. Its output so far is above; its completion arrives as a message on its own, so do not poll it or run it again. Read its latest output with pi-background-log (jobId ${job.id}) and stop it with pi-background-cancel`,
+					`[Still running after ${timeout} seconds: moved to the background as job ${job.id}, not killed. Its output so far is above; its completion arrives as a message on its own, so do not poll it or\
+ run it again. Read its latest output with pi-background-log (jobId ${job.id}) and stop it with pi-background-cancel`,
 					job.logError ? `Could not create the log: ${sanitizeText(job.logError)}` : `Log: ${sanitizeText(job.logPath)}`,
 				].filter(Boolean).join(". ") + "]";
 				const details = result.details as { truncation?: { truncated?: boolean }; fullOutputPath?: string; fullOutputError?: string } | undefined;
