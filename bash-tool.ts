@@ -112,7 +112,7 @@ export function registerBash(pi: ExtensionAPI, jobs: Jobs, session: Session) {
 				...outputFields,
 				exit_code: Type.Optional(Type.Number({ description: "Absent when the command moved to the background" })),
 				background_job_id: Type.Optional(Type.String({ description: "The pi-background job the command became, when it ran past its timeout" })),
-				background_log_path: Type.Optional(Type.String({ description: "That job's log, which receives its output from the move on" })),
+				background_log_path: Type.Optional(Type.String({ description: "That job's log: its output so far and all that follows" })),
 			}),
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
 				const timeout = params.timeout ?? defaultTimeout;
