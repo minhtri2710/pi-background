@@ -113,6 +113,8 @@ export interface Job {
 	resolveFinished: () => void;
 	pid?: number;
 	stopping?: Promise<void>;
+	/** Its process group got SIGTERM and may still be alive, also after the shell itself ended and the job has its final status. */
+	terminating?: boolean;
 }
 
 /** What a job needs of the session that starts it: a worker's own working directory goes with the session's identity. */
@@ -167,7 +169,7 @@ export function getProcessState(): RuntimeState {
 		// Pi kills the shells it spawns when it exits; these are spawned here, so they are killed here.
 		process.once("exit", () => {
 			for (const job of created.jobs.values()) {
-				if (job.status === "running" && job.pid !== undefined) {
+				if ((job.status === "running" || job.terminating) && job.pid !== undefined) {
 					signalGroup(job.pid, "SIGKILL", true);
 				}
 			}
@@ -220,6 +222,7 @@ export function terminate(job: Job): Promise<void> {
 	const pid = job.pid;
 	if (pid === undefined) return Promise.resolve();
 	signalGroup(pid, "SIGTERM");
+	job.terminating = true;
 	const deadline = Date.now() + KILL_GRACE_MS;
 	return new Promise((resolve) => {
 		// Unref'd: a Pi exiting meanwhile kills the group from its exit handler, so the check need not hold the process open.
@@ -228,6 +231,7 @@ export function terminate(job: Job): Promise<void> {
 			if (alive && Date.now() < deadline) return;
 			clearInterval(check);
 			if (alive) killGroup(pid);
+			job.terminating = false;
 			resolve();
 		}, 50);
 		check.unref?.();

@@ -1159,3 +1159,30 @@ test("bash: the log of a command that moved keeps the start of a long output, in
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("a child that ignores SIGTERM does not outlive a Pi that exits right after its job timed out", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-grace-"));
+  const command = "(trap '' TERM; sleep 30) & wait";
+  try {
+    const script = `
+      const { createJobs } = await import(${JSON.stringify(new URL("./job-manager.ts", import.meta.url).href)});
+      const jobs = createJobs({ sendMessage() {} }, { sessionId: "s", shuttingDown: false });
+      const job = await jobs.start({ command: ${JSON.stringify(command)}, timeout: 0.3 }, { cwd: ${JSON.stringify(cwd)}, sessionManager: { getSessionId: () => "s", getSessionFile: () => undefined } });
+      await job.finished;
+      console.log(job.pid);
+      process.exit(0);`;
+    const { spawnSync } = await import("node:child_process");
+    const pi = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 20_000 });
+    const pid = Number(pi.stdout.trim());
+    assert.ok(pid > 0, pi.stderr);
+    try {
+      const deadline = Date.now() + 1000;
+      while (!gone(-pid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(gone(-pid), true, "the exit killed the group");
+    } finally {
+      try { process.kill(-pid, "SIGKILL"); } catch {}
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
