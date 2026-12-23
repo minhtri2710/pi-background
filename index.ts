@@ -110,6 +110,7 @@ export default function (pi: ExtensionAPI) {
 		output: job.status === "running" ? job.capture : job.output,
 		outputTruncated: job.outputTruncated,
 		logTruncated: job.logTruncated,
+		logStartMissing: job.logStartMissing,
 		...(job.logError !== undefined ? { logError: sanitizeText(job.logError) } : {}),
 	});
 	const workerJob = (jobId: string) => {

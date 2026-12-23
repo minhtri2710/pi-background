@@ -18,6 +18,8 @@ export interface WorkerJobView {
 	logTruncated: boolean;
 	/** Why the log file is incomplete, sanitized for display. */
 	logError?: string;
+	/** The log file lacks the start of the output. */
+	logStartMissing?: boolean;
 }
 
 /** The job machinery of the Pi session, which the extension owns; the tools only ask it. Only the jobs workers started are visible. */
@@ -56,9 +58,10 @@ export const tailSchema = Type.Optional(Type.Integer({ description: `How many of
  * What a log read says of output it leaves out. The log file stands in for the dropped part only while it is complete:
  * once it hit its cap or a write failed, it is the log that is missing output, and the note says so. `logError` is shown as given.
  */
-export function truncationNotes(job: { outputTruncated: boolean; logTruncated: boolean; logError?: string }, tailCut: boolean): string[] {
+export function truncationNotes(job: { outputTruncated: boolean; logTruncated: boolean; logError?: string; logStartMissing?: boolean }, tailCut: boolean): string[] {
 	const notes: string[] = [];
-	if (tailCut || job.outputTruncated) notes.push(job.logTruncated || job.logError ? "Earlier output was dropped from this view." : "Earlier output was dropped from this view; the log file has it.");
+	if (tailCut || job.outputTruncated) notes.push(job.logTruncated || job.logError || job.logStartMissing ? "Earlier output was dropped from this view." : "Earlier output was dropped from this view; the log file has it.");
+	if (job.logStartMissing) notes.push("The start of the output is not in the log file.");
 	if (job.logTruncated) notes.push("The log file stops at 50 MiB; output after that is not in it.");
 	if (job.logError) notes.push(`The log file is incomplete: ${job.logError}`);
 	return notes;

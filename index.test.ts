@@ -1204,3 +1204,28 @@ test("a tasks folder that already existed without a .gitignore gets one, and an 
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("bash: when the output before the move could not be saved, the log says so and has the latest of it and all that follows", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-nosave-")), temp = process.env.TMPDIR;
+  try {
+    const { tools, handlers } = loadFull();
+    const ctx = bashCtx(cwd, "nosave");
+    handlers.session_start({}, ctx);
+    process.env.TMPDIR = join(cwd, "missing");
+    const result = await tools.bash.execute("t", { command: "echo first; seq 1 90000; sleep 1.5; echo later", timeout: 1 }, undefined, undefined, ctx)
+      .finally(() => { if (temp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = temp; });
+    assert.equal(result.details.fullOutputPath, undefined);
+    const { background_job_id: jobId, background_log_path: logPath } = result.structuredContent;
+    assert.ok(logPath, result.content[0].text);
+    await jobs().get(jobId).finished;
+    const log = await readFile(logPath, "utf8");
+    assert.match(log, /^\[The output before this was not saved\]\n/);
+    assert.ok(log.endsWith("\n89999\n90000\nlater\n"), log.slice(-60));
+    const read = (await tools["pi-background-log"].execute("t", { jobId, tail: 5 }, undefined, undefined, ctx)).content[0].text;
+    assert.doesNotMatch(read, /the log file has it/);
+    assert.match(read, /The start of the output is not in the log file/);
+    await handlers.session_shutdown({ reason: "quit" });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

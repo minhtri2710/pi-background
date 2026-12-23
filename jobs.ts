@@ -87,6 +87,8 @@ export interface Job {
 	logPendingBytes: number;
 	logTruncated: boolean;
 	logError?: string;
+	/** The output before a bash command's move was not saved in full, so the log starts late. */
+	logStartMissing?: boolean;
 	logPause?: (paused: boolean) => void;
 	startedAt: number;
 	finishedAt?: number;
@@ -314,21 +316,29 @@ async function writeLog(job: Job, bytes: Buffer): Promise<void> {
 
 /**
  * Starts the log with the output in a file that is not known yet; what appendLog gets meanwhile waits behind it. The function
- * returned takes the file, or undefined when there is none, and settles once it is copied.
+ * returned takes the file, or undefined when there is none, and settles once it is copied. Without a readable file the log
+ * starts with the latest output the job still holds.
  */
 export function seedLog(job: Job): (path: string | undefined) => Promise<void> {
+	const latest = job.capture;
 	let give!: (path: string | undefined) => void;
 	const source = new Promise<string | undefined>((resolve) => { give = resolve; });
 	const seeded = job.logQueue = job.logQueue
 		.then(async () => {
 			const path = await source;
 			if (job.logError) return;
-			if (path === undefined) throw new Error("The output before the move to the background was not saved");
-			// A character cut at the file's end is finished by the job's own decoder.
-			const decoder = new TextDecoder();
-			for await (const chunk of createReadStream(path)) {
-				await writeLog(job, Buffer.from(sanitizeText(decoder.decode(chunk as Buffer, { stream: true })), "utf8"));
-				if (job.logTruncated) return;
+			try {
+				if (path === undefined) throw new Error("no file");
+				// A character cut at the file's end is finished by the job's own decoder.
+				const decoder = new TextDecoder();
+				for await (const chunk of createReadStream(path)) {
+					await writeLog(job, Buffer.from(sanitizeText(decoder.decode(chunk as Buffer, { stream: true })), "utf8"));
+					if (job.logTruncated) return;
+				}
+			} catch {
+				// A log that cannot be written fails here again.
+				job.logStartMissing = true;
+				await writeLog(job, Buffer.from("[The output before this was not saved]\n" + latest, "utf8"));
 			}
 		})
 		.catch((error: unknown) => {
