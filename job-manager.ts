@@ -341,7 +341,10 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 		try {
 			const logDir = dirname(job.logPath);
 			await ensureLogDirectory(dirname(logDir));
-			await ensureLogDirectory(logDir, (dir) => writeFile(join(dir, ".gitignore"), "*\n", { flag: "wx" }));
+			await ensureLogDirectory(logDir);
+			await writeFile(join(logDir, ".gitignore"), "*\n", { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
+				if (error.code !== "EEXIST") throw error;
+			});
 			// Best effort: a log that cannot be removed never stops a job from starting.
 			await pruneOldLogs(logDir, new Set([...state.jobs.values()].map((item) => item.logPath))).catch(() => {});
 			job.logHandle = await open(job.logPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0), 0o600);

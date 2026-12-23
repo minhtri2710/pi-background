@@ -1186,3 +1186,21 @@ test("a child that ignores SIGTERM does not outlive a Pi that exits right after 
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("a tasks folder that already existed without a .gitignore gets one, and an existing one is kept", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-ignore-"));
+  const file = join(cwd, ".pi/tasks/.gitignore");
+  try {
+    await mkdir(join(cwd, ".pi/tasks"), { recursive: true });
+    const { tools } = loadFull();
+    const ctx = sessionCtx(cwd, "ignore");
+    const run = async () => settled((await tools["pi-background"].execute("t", { command: "true", ...quiet }, undefined, undefined, ctx)).details.jobId);
+    await run();
+    assert.equal(await readFile(file, "utf8"), "*\n");
+    await writeFile(file, "mine\n");
+    await run();
+    assert.equal(await readFile(file, "utf8"), "mine\n");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

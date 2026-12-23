@@ -238,19 +238,16 @@ export function terminate(job: Job): Promise<void> {
 	});
 }
 
-export async function ensureLogDirectory(path: string, onCreate?: (path: string) => Promise<void>): Promise<void> {
-	let created = true;
+export async function ensureLogDirectory(path: string): Promise<void> {
 	try {
 		await mkdir(path);
 	} catch (error) {
 		if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-		created = false;
 	}
 	const info = await lstat(path);
 	if (info.isSymbolicLink() || !info.isDirectory()) {
 		throw new Error(`Log directory must be a real directory: ${path}`);
 	}
-	if (created) await onCreate?.(path);
 }
 
 // Drops lone surrogates, format characters and control characters other than tab, newline and carriage return.
