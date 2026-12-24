@@ -28,9 +28,17 @@ Output pipes stay open and drained after the call returns, so a process the comm
 
 Use them for a quick look, not in a polling loop.
 
+## Session tree
+
+A job's result belongs to the branch it was started on: the launch records the session's leaf, and the completion is sent only while the session is on a branch that contains it (a compaction changes nothing), when Pi is idle or inside a run. Back on such a branch it may start a turn by itself. A busy session (compacting, or summarizing for `/tree`) is tried again every second. When two branches both contain the launch, the one that is current first gets the result, once.
+
+A result that waits for its branch is announced once in a notification, and counted in the status line. `pi-background-list`, `pi-background-log` and `/bg` show it from any branch without delivering it. A `wakeAfter` reminder that falls due on another branch is dropped.
+
+When the session is left (Pi exits, a switch or a fork), undelivered completions are written to the session as entries the model does not see, together with a notice for each job stopped by it; a reload writes the stop notices only. They are delivered when the session is resumed, on the branch each job was started on. A stop notice never starts a turn.
+
 ## Jobs screen
 
-`/bg`, `ctrl+shift+j`, `ctrl+shift+k`: open an interactive pane showing this session's jobs, live output tail, scrolling (`PageUp`/`PageDown`, `Shift+Up`/`Shift+Down`, `G`/`End`), and cancel (`x`). While any job runs, the status bar displays `bg N running · /bg`.
+`/bg`, `ctrl+shift+j`, `ctrl+shift+k`: open an interactive pane showing this session's jobs, live output tail, scrolling (`PageUp`/`PageDown`, `Shift+Up`/`Shift+Down`, `G`/`End`), and cancel (`x`). While any job runs or a result waits for its branch, the status bar displays `bg N running · M waiting on another branch · /bg`, leaving out a part that is zero.
 
 ## Workers
 

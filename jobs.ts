@@ -19,6 +19,8 @@ const MAX_LOG_BYTES = 50 * 1024 * 1024;
 export const KILL_GRACE_MS = 2000;
 const LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const JOB_MESSAGE_TYPE = "background-bash";
+/** A session entry, which the model never sees, holding a job's notice until its session is on the job's branch. */
+export const JOB_HELD_TYPE = "background-bash-held";
 /** Codemode reaches these tools as one deferred namespace: the prompt lists a line for it, and api() shows the tools with their guidelines. */
 export const TOOL_EXPOSURE = {
 	exposure: "deferred" as const,
@@ -79,6 +81,16 @@ export interface Job {
 	id: string;
 	command: string;
 	sessionId: string;
+	/** The session's leaf when the job was launched: its result is delivered only on a branch that has it. */
+	anchor: string | null;
+	/** The notice of a job that was read back from a held session entry. */
+	held?: Pick<HeldNotice, "content" | "triggerTurn">;
+	/** A held session entry has this job's notice. */
+	saved?: boolean;
+	/** The user was told that the result waits for its branch. */
+	waitingNotified?: boolean;
+	/** The wakeAfter time passed while the session was busy. */
+	wakeDue?: boolean;
 	name?: string;
 	description?: string;
 	cwd: string;
@@ -130,7 +142,7 @@ export interface Job {
 /** What a job needs of the session that starts it: a worker's own working directory goes with the session's identity. */
 export type StartOrigin = {
 	cwd: string;
-	sessionManager: Pick<ExtensionContext["sessionManager"], "getSessionId" | "getSessionFile">;
+	sessionManager: Pick<ExtensionContext["sessionManager"], "getSessionId" | "getSessionFile" | "getLeafId">;
 	model?: ExtensionContext["model"];
 	thinkingLevel?: ExtensionContext["thinkingLevel"];
 };
@@ -159,6 +171,19 @@ export interface JobNotice {
 	output: string;
 	outputTruncated: boolean;
 	finishedAt: number;
+}
+
+/** The data of a JOB_HELD_TYPE entry. */
+export interface HeldNotice {
+	sessionId: string;
+	anchor: string | null;
+	startedAt: number;
+	notifyOnCompletion: boolean;
+	triggerOnCompletion: boolean;
+	/** A stop notice never starts a turn. */
+	triggerTurn: boolean;
+	content: string;
+	notice: JobNotice;
 }
 
 export type JobMessageDetails = JobNotice | (StartDetails & { elapsed: string });

@@ -6,13 +6,17 @@ import test from "node:test";
 import { workerExtensions } from "@minhtri2710/pi-durable-shared/worker-extensions";
 import { RELOAD_GRACE_MS } from "@minhtri2710/pi-durable-shared/reload-grace";
 import background from "./index.ts";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+
+/** A session with no entries: every anchor is on its branch. */
+const tree = { getLeafId: () => null, getEntry: () => undefined, getBranch: () => [], getEntries: () => [] };
 
 test("pi-background-cancel stops a running job of this session and refuses another session's", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {
     const tools: Record<string, any> = {}, sent: unknown[] = [];
     background({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerMessageRenderer: () => {}, registerShortcut: () => {}, registerCommand: () => {}, on: () => {}, sendMessage: (message: unknown) => sent.push(message) } as any);
-    const ctx = (id: string) => ({ cwd, sessionManager: { getSessionId: () => id, getSessionFile: () => undefined } }) as any;
+    const ctx = (id: string) => ({ cwd, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => id, getSessionFile: () => undefined } }) as any;
     const started = await tools["pi-background"].execute("t", { command: "sleep 30" }, undefined, undefined, ctx("s1"));
     const jobId = started.details.jobId;
     await assert.rejects(tools["pi-background-cancel"].execute("t", { jobId }, undefined, undefined, ctx("s2")), /Unknown background job .*: not a job of this session/);
@@ -32,7 +36,7 @@ test("wakeAfter wakes the agent once with the latest output while the job runs, 
   try {
     const tools: Record<string, any> = {}, sent: any[] = [], handlers: Record<string, any> = {};
     background({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerMessageRenderer: () => {}, registerShortcut: () => {}, registerCommand: () => {}, on: (name: string, handler: any) => { handlers[name] = handler; }, sendMessage: (message: unknown, options: unknown) => sent.push([message, options]) } as any);
-    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "s1", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "s1", getSessionFile: () => undefined } } as any;
     handlers.session_start({}, ctx);
     const slow = await tools["pi-background"].execute("t", { command: "echo first line; sleep 30", wakeAfter: 1, triggerOnCompletion: false, notifyOnCompletion: false }, undefined, undefined, ctx);
     const quick = await tools["pi-background"].execute("t", { command: "true", wakeAfter: 1, triggerOnCompletion: false, notifyOnCompletion: false }, undefined, undefined, ctx);
@@ -53,9 +57,9 @@ test("wakeAfter wakes the agent once with the latest output while the job runs, 
 
 const jobs = () => (globalThis as any)[Symbol.for("pi-background.process-state")].jobs;
 const settled = async (jobId: string) => { const job = jobs().get(jobId); while (job?.status === "running") await new Promise((resolve) => setTimeout(resolve, 10)); return job; };
-const load = (sendMessage: (...args: any[]) => void) => {
+const load = (sendMessage: (...args: any[]) => void, appendEntry?: (type: string, data: unknown) => void) => {
   const tools: Record<string, any> = {}, handlers: Record<string, any> = {};
-  background({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerMessageRenderer: () => {}, registerShortcut: () => {}, registerCommand: () => {}, on: (name: string, handler: any) => { handlers[name] = handler; }, sendMessage } as any);
+  background({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerMessageRenderer: () => {}, registerShortcut: () => {}, registerCommand: () => {}, on: (name: string, handler: any) => { handlers[name] = handler; }, sendMessage, appendEntry } as any);
   return { tools, handlers };
 };
 
@@ -66,7 +70,7 @@ test("a job gets this session's PI_* variables only, and its log directory ignor
   process.env.PI_MODEL = "stale-model";
   try {
     const { tools } = load(() => {});
-    const ctx = { cwd, sessionManager: { getSessionId: () => "env", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "env", getSessionFile: () => undefined } } as any;
     const started = await tools["pi-background"].execute("t", { command: 'echo "$PI_SESSION_ID ${PI_SESSION_FILE-unset} ${PI_MODEL-unset}"', notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
     assert.equal((await settled(started.details.jobId)).output.trim(), "env unset unset");
     assert.equal(await readFile(join(cwd, ".pi/tasks/.gitignore"), "utf8"), "*\n");
@@ -80,7 +84,7 @@ test("cancel sends SIGTERM first and SIGKILL only to a job that ignores it", asy
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {
     const { tools } = load(() => {});
-    const ctx = { cwd, sessionManager: { getSessionId: () => "term", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "term", getSessionFile: () => undefined } } as any;
     const run = async (command: string) => {
       const { details } = await tools["pi-background"].execute("t", { command }, undefined, undefined, ctx);
       while (!jobs().get(details.jobId).capture.includes("ready")) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -109,7 +113,7 @@ test("starting a job removes week-old job logs an exited Pi left, and nothing el
     await utimes(stale, old, old);
     await utimes(other, old, old);
     const { tools } = load(() => {});
-    const ctx = { cwd, sessionManager: { getSessionId: () => "prune", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "prune", getSessionFile: () => undefined } } as any;
     const started = await tools["pi-background"].execute("t", { command: "printf 'a\\342\\200\\213b\\001c'", notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
     // Output keeps its text and loses format and control characters.
     assert.equal((await settled(started.details.jobId)).output.trim(), "abc");
@@ -126,7 +130,7 @@ test("pruning keeps a finished job whose completion was not delivered, deletes p
   try {
     jobs().clear();
     const { tools, handlers } = load(() => { throw new Error("session gone"); });
-    const ctx = (id: string) => ({ cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => id, getSessionFile: () => undefined } }) as any;
+    const ctx = (id: string) => ({ cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => id, getSessionFile: () => undefined } }) as any;
     handlers.session_start({}, ctx("active"));
     // Another session's completion waits for that session.
     const waiting = await tools["pi-background"].execute("t", { command: "true" }, undefined, undefined, ctx("other"));
@@ -154,14 +158,15 @@ test("pruning keeps a finished job whose completion was not delivered, deletes p
   }
 });
 
-test("a job stopped because its session shut down leaves a notice in that session, without starting a turn", async () => {
+test("a job stopped because its session shut down leaves a notice for that session, without starting a turn", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {
     const sent: any[] = [];
-    const { tools, handlers } = load((message: unknown, options: unknown) => sent.push([message, options]));
-    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "reaped", getSessionFile: () => undefined } } as any;
+    const session = SessionManager.inMemory(cwd);
+    const { tools, handlers } = load((message: unknown, options: unknown) => sent.push([message, options]), (type, data) => session.appendCustomEntry(type, data));
+    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, isIdle: () => true, sessionManager: session } as any;
     handlers.session_start({}, ctx);
-    const other = { ...ctx, sessionManager: { getSessionId: () => "other", getSessionFile: () => undefined } };
+    const other = { ...ctx, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "other", getSessionFile: () => undefined } };
     const start = (params: object, context = ctx) => tools["pi-background"].execute("t", params, undefined, undefined, context);
     const { details } = await start({ command: "echo queued; sleep 30", name: "lane", notifyOnCompletion: false });
     // None of these get a notice: a job a cancel is already stopping, a job started quiet, another session's job.
@@ -174,6 +179,10 @@ test("a job stopped because its session shut down leaves a notice in that sessio
     // A second shutdown with no session started stops every job left, and still writes none of another session's.
     await handlers.session_shutdown({ type: "session_shutdown", reason: "quit" });
     for (const id of [details.jobId, cancelling.details.jobId, quiet.details.jobId, elsewhere.details.jobId]) assert.equal((await settled(id)).status, "cancelled");
+    // Nothing the model sees is written while the session is being left.
+    assert.equal(sent.length, 0);
+    jobs().clear();
+    handlers.session_start({}, ctx);
     assert.equal(sent.length, 1);
     const [message, options] = sent[0];
     assert.equal(message.details.jobId, details.jobId);
@@ -181,7 +190,7 @@ test("a job stopped because its session shut down leaves a notice in that sessio
     // Shown only to a job that asked to show its completion; the agent still reads it.
     assert.equal(message.display, false);
     assert.match(message.content, /stopped[\s\S]*session shut down \(quit\)[\s\S]*queued/);
-    assert.deepEqual(options, { triggerTurn: false });
+    assert.deepEqual(options, { deliverAs: "steer", triggerTurn: false });
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -191,7 +200,7 @@ test("a start after shutdown or abort is refused and leaves no process or log be
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {
     const { tools, handlers } = load(() => {});
-    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "late", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "late", getSessionFile: () => undefined } } as any;
     handlers.session_start({}, ctx);
     const before = jobs().size;
     const controller = new AbortController();
@@ -211,7 +220,7 @@ test("C1 controls are dropped from output, the start preview survives a missing 
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {
     const { tools } = load(() => {});
-    const ctx = { cwd, sessionManager: { getSessionId: () => "c1", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "c1", getSessionFile: () => undefined } } as any;
     const started = await tools["pi-background"].execute("t", { command: "printf 'a\\302\\205b'", notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
     assert.equal((await settled(started.details.jobId)).output.trim(), "ab");
     const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
@@ -233,7 +242,7 @@ test("the cancel tool returns after the job has stopped, and a flood of output k
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {
     const { tools } = load(() => {});
-    const ctx = { cwd, sessionManager: { getSessionId: () => "await", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "await", getSessionFile: () => undefined } } as any;
     const { details } = await tools["pi-background"].execute("t", { command: "trap '' TERM; echo ready; sleep 30" }, undefined, undefined, ctx);
     while (!jobs().get(details.jobId).capture.includes("ready")) await new Promise((resolve) => setTimeout(resolve, 10));
     const started = Date.now();
@@ -254,7 +263,7 @@ test("a multi-byte character cut at the end of a chunk is finished by its own st
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {
     const { tools } = load(() => {});
-    const ctx = { cwd, sessionManager: { getSessionId: () => "utf8", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "utf8", getSessionFile: () => undefined } } as any;
     // The euro sign is e2 82 ac: stdout gets its first two bytes, stderr a whole one, stdout the last byte.
     const started = await tools["pi-background"].execute("t", { command: 'printf "\\342\\202"; sleep 0.3; printf "\\342\\202\\254" >&2; sleep 0.3; printf "\\254"', notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
     assert.equal((await settled(started.details.jobId)).output, "\u20ac\u20ac");
@@ -267,7 +276,7 @@ test("when the cancel tool returns, the job has its final status, its log is clo
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {
     const { tools } = load(() => {});
-    const ctx = { cwd, sessionManager: { getSessionId: () => "final", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "final", getSessionFile: () => undefined } } as any;
     const { details } = await tools["pi-background"].execute("t", { command: "echo ready; sleep 30", notifyOnCompletion: false, triggerOnCompletion: false }, undefined, undefined, ctx);
     while (!jobs().get(details.jobId).capture.includes("ready")) await new Promise((resolve) => setTimeout(resolve, 10));
     await tools["pi-background-cancel"].execute("t", { jobId: details.jobId }, undefined, undefined, ctx);
@@ -279,12 +288,12 @@ test("when the cancel tool returns, the job has its final status, its log is clo
   }
 });
 
-const loadFull = (sent: any[] = []) => {
+const loadFull = (sent: any[] = [], appendEntry?: (type: string, data: unknown) => void) => {
   const tools: Record<string, any> = {}, handlers: Record<string, any> = {}, renderers: Record<string, any> = {};
-  background({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerMessageRenderer: (name: string, render: any) => { renderers[name] = render; }, registerShortcut: () => {}, registerCommand: (name: string, command: any) => { tools[`/${name}`] = command; }, on: (name: string, handler: any) => { handlers[name] = handler; }, sendMessage: (...args: any[]) => sent.push(args) } as any);
+  background({ registerTool: (tool: any) => { tools[tool.name] = tool; }, registerMessageRenderer: (name: string, render: any) => { renderers[name] = render; }, registerShortcut: () => {}, registerCommand: (name: string, command: any) => { tools[`/${name}`] = command; }, on: (name: string, handler: any) => { handlers[name] = handler; }, sendMessage: (...args: any[]) => sent.push(args), appendEntry } as any);
   return { tools, handlers, renderers };
 };
-const sessionCtx = (cwd: string, id: string, extra: object = {}) => ({ cwd, mode: "print", ui: { setStatus() {}, setWidget() {}, notify() {} }, sessionManager: { getSessionId: () => id, getSessionFile: () => undefined }, ...extra }) as any;
+const sessionCtx = (cwd: string, id: string, extra: object = {}) => ({ cwd, mode: "print", ui: { setStatus() {}, setWidget() {}, notify() {} }, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => id, getSessionFile: () => undefined }, ...extra }) as any;
 const quiet = { notifyOnCompletion: false, triggerOnCompletion: false };
 const until = async (test: () => boolean, ms = 5000) => { const end = Date.now() + ms; while (!test() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 10)); assert.ok(test(), "condition not reached"); };
 
@@ -436,7 +445,7 @@ async function sessionA() {
     mode: "rpc",
     hasUI: true,
     ui: { setStatus: () => {}, notify: () => {} },
-    sessionManager: { getSessionId: () => "sess-a", getSessionFile: () => undefined },
+    isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "sess-a", getSessionFile: () => undefined },
   } as any;
   handlers.session_start({}, ctx);
   return { cwd, sent, handlers, tools, ctx };
@@ -513,7 +522,7 @@ test("a worker starts a job, reads its output and exit status, and cancels a run
   try {
     const sent: unknown[] = [];
     const { handlers } = load((message: unknown) => sent.push(message));
-    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "worker", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "worker", getSessionFile: () => undefined } } as any;
     handlers.session_start({}, ctx);
     const extension = workerExtensions().find((item) => item.name === "workers.ext.pi-background")!;
     const worker: Record<string, any> = Object.fromEntries(extension.tools!.map((tool: any) => [tool.name, tool]));
@@ -561,7 +570,7 @@ test("a worker's wait parks while the job runs, keeps its first deadline, and re
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {
     const { handlers } = load(() => {});
-    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "waiter", getSessionFile: () => undefined } } as any;
+    const ctx = { cwd, mode: "print", ui: { setStatus() {}, setWidget() {} }, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "waiter", getSessionFile: () => undefined } } as any;
     handlers.session_start({}, ctx);
     const extension = workerExtensions().find((item) => item.name === "workers.ext.pi-background")!;
     const worker: Record<string, any> = Object.fromEntries(extension.tools!.map((tool: any) => [tool.name, tool]));
@@ -591,7 +600,7 @@ test("a worker's wait parks while the job runs, keeps its first deadline, and re
 test("the worker tools are offered while the extension loads, stay through a reload, and are withdrawn at a real shutdown", async () => {
   const names = () => workerExtensions().filter((item) => item.name === "workers.ext.pi-background").length;
   const { handlers } = load(() => {});
-  const ctx = { cwd: tmpdir(), mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "reg", getSessionFile: () => undefined } } as any;
+  const ctx = { cwd: tmpdir(), mode: "print", ui: { setStatus() {}, setWidget() {} }, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "reg", getSessionFile: () => undefined } } as any;
   assert.equal(names(), 1);
   await handlers.session_shutdown({ reason: "reload" });
   assert.equal(names(), 1);
@@ -626,7 +635,7 @@ test("end to end in a durable harness: a worker's pi-background-wait parks while
   const { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
   const dir = await mkdtemp(join(tmpdir(), "bg-e2e-"));
   const { handlers } = load(() => {});
-  const ctx = { cwd: dir, mode: "print", ui: { setStatus() {}, setWidget() {} }, sessionManager: { getSessionId: () => "e2e", getSessionFile: () => undefined } } as any;
+  const ctx = { cwd: dir, mode: "print", ui: { setStatus() {}, setWidget() {} }, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => "e2e", getSessionFile: () => undefined } } as any;
   handlers.session_start({}, ctx);
   let harness: Awaited<ReturnType<typeof Harness.open>> | undefined;
   try {
@@ -726,7 +735,7 @@ test("the main agent lists this session's jobs and reads one's output; another s
   const cwd = await mkdtemp(join(tmpdir(), "bg-"));
   try {
     const { tools } = load(() => {});
-    const ctx = (id: string) => ({ cwd, sessionManager: { getSessionId: () => id, getSessionFile: () => undefined } }) as any;
+    const ctx = (id: string) => ({ cwd, isIdle: () => true, sessionManager: { ...tree, getSessionId: () => id, getSessionFile: () => undefined } }) as any;
     assert.equal(tools["pi-background-list"].annotations.readOnlyHint, true);
     assert.equal(tools["pi-background-log"].annotations.readOnlyHint, true);
     assert.deepEqual((await tools["pi-background-list"].execute("t", {}, undefined, undefined, ctx("list-a"))).structuredContent, { jobs: [] });
@@ -924,12 +933,13 @@ test("bash: Esc kills the whole tree of a call that waits, and a session shutdow
   const cwd = await mkdtemp(join(tmpdir(), "bg-bash-"));
   try {
     const sent: any[] = [];
-    const { tools, handlers } = loadFull(sent);
-    const ctx = bashCtx(cwd, "esc");
+    const session = SessionManager.inMemory(cwd);
+    const { tools, handlers } = loadFull(sent, (type, data) => session.appendCustomEntry(type, data));
+    const ctx = sessionCtx(cwd, "esc", { model: { provider: "p", id: "m" }, sessionManager: session });
     handlers.session_start({}, ctx);
     const abort = new AbortController();
     const call = tools.bash.execute("t", { command: "sleep 30 & echo $! > child; echo waiting; sleep 30" }, abort.signal, undefined, ctx);
-    await until(() => [...jobs().values()].some((job: any) => job.sessionId === "esc" && job.capture.includes("waiting")));
+    await until(() => [...jobs().values()].some((job: any) => job.sessionId === session.getSessionId() && job.capture.includes("waiting")));
     abort.abort();
     await assert.rejects(call, /waiting\n\n\nCommand aborted/);
     const child = Number(await readFile(join(cwd, "child"), "utf8"));
@@ -939,6 +949,7 @@ test("bash: Esc kills the whole tree of a call that waits, and a session shutdow
     await handlers.session_shutdown({ type: "session_shutdown", reason: "quit" });
     assert.equal((await settled(moved.structuredContent.background_job_id)).status, "cancelled");
     await until(() => gone(child2));
+    handlers.session_start({}, ctx);
     assert.equal(sent.length, 1, "only the moved job leaves a stopped notice");
     assert.equal(sent[0][0].details.jobId, moved.structuredContent.background_job_id);
   } finally {
@@ -1167,7 +1178,7 @@ test("a child that ignores SIGTERM does not outlive a Pi that exits right after 
     const script = `
       const { createJobs } = await import(${JSON.stringify(new URL("./job-manager.ts", import.meta.url).href)});
       const jobs = createJobs({ sendMessage() {} }, { sessionId: "s", shuttingDown: false });
-      const job = await jobs.start({ command: ${JSON.stringify(command)}, timeout: 0.3 }, { cwd: ${JSON.stringify(cwd)}, sessionManager: { getSessionId: () => "s", getSessionFile: () => undefined } });
+      const job = await jobs.start({ command: ${JSON.stringify(command)}, timeout: 0.3 }, { cwd: ${JSON.stringify(cwd)}, sessionManager: { getLeafId: () => null, getSessionId: () => "s", getSessionFile: () => undefined } });
       await job.finished;
       console.log(job.pid);
       process.exit(0);`;
@@ -1226,6 +1237,134 @@ test("bash: when the output before the move could not be saved, the log says so 
     assert.match(read, /The start of the output is not in the log file/);
     await handlers.session_shutdown({ reason: "quit" });
   } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+/** An extension instance on a real session tree, which takes what the extension sends and appends as Pi does while idle. */
+const onTree = (cwd: string, session = SessionManager.inMemory(cwd)) => {
+  const sent: any[] = [], notices: string[] = [], status: (string | undefined)[] = [];
+  const tools: Record<string, any> = {}, handlers: Record<string, any> = {};
+  background({
+    registerTool: (tool: any) => { tools[tool.name] = tool; }, registerMessageRenderer: () => {}, registerShortcut: () => {}, registerCommand: () => {},
+    on: (name: string, handler: any) => { handlers[name] = handler; },
+    appendEntry: (type: string, data: unknown) => session.appendCustomEntry(type, data),
+    sendMessage: (message: any, options: any) => { sent.push([message, options]); session.appendCustomMessageEntry(message.customType, message.content, message.display, message.details); },
+  } as any);
+  const state = { idle: true };
+  const ctx = { cwd, mode: "print", ui: { setStatus: (_key: string, text?: string) => status.push(text), setWidget() {}, notify: (text: string) => notices.push(text) }, isIdle: () => state.idle, sessionManager: session } as any;
+  handlers.session_start({}, ctx);
+  const run = async (tool: string, params: object) => (await tools[tool].execute("t", params, undefined, undefined, ctx));
+  const tree = (id: string) => { session.branch(id); handlers.session_tree({}, ctx); };
+  return { session, sent, notices, status, tools, handlers, ctx, state, run, tree };
+};
+/** Two branches: what is launched on \x60launched\x60 is not on \x60other\x60. */
+const fork = (session: SessionManager) => {
+  const root = session.appendCustomEntry("mark"), launched = session.appendCustomEntry("mark");
+  session.branch(root);
+  const other = session.appendCustomEntry("mark");
+  session.branch(launched);
+  return { launched, other };
+};
+
+test("a result waits for its branch, says so once, stays readable, and is delivered once when the session is back and idle", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-tree-"));
+  try {
+    const pi = onTree(cwd);
+    const { launched, other } = fork(pi.session);
+    const { details: { jobId } } = await pi.run("pi-background", { command: "sleep 0.3; echo result", name: "lane" });
+    pi.tree(other);
+    await settled(jobId);
+    await until(() => pi.notices.length === 1);
+    assert.match(pi.notices[0], new RegExp(`${jobId} \\(lane\\) completed[\\s\\S]*another branch[\\s\\S]*/tree`));
+    assert.equal(pi.status.at(-1), "bg 1 waiting on another branch · /bg");
+    assert.match((await pi.run("pi-background-log", { jobId })).content[0].text, /result/);
+    assert.match((await pi.run("pi-background-list", {})).content[0].text, /completed/);
+    pi.handlers.agent_settled({}, pi.ctx);
+    assert.equal(pi.sent.length, 0);
+    assert.equal(pi.notices.length, 1);
+
+    // A /tree that is cancelled sends no event: a busy session is asked again.
+    pi.state.idle = false;
+    pi.tree(launched);
+    assert.equal(pi.sent.length, 0);
+    pi.state.idle = true;
+    await until(() => pi.sent.length === 1, 3000);
+    assert.equal(pi.sent[0][0].details.jobId, jobId);
+    assert.deepEqual(pi.sent[0][1], { deliverAs: "steer", triggerTurn: true });
+    assert.equal(pi.status.at(-1), undefined);
+    pi.tree(other);
+    pi.tree(launched);
+    assert.equal(pi.sent.length, 1);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("inside a run a result on its branch is sent at once, and a wake-up off its branch is dropped", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-tree-"));
+  try {
+    const pi = onTree(cwd);
+    const { launched, other } = fork(pi.session);
+    const slow = await pi.run("pi-background", { command: "sleep 30", wakeAfter: 0.2 });
+    pi.tree(other);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    pi.tree(launched);
+    assert.equal(pi.sent.length, 0);
+    pi.handlers.agent_start({}, pi.ctx);
+    pi.state.idle = false;
+    const quick = await pi.run("pi-background", { command: "true" });
+    await settled(quick.details.jobId);
+    await until(() => pi.sent.length === 1);
+    assert.equal(pi.sent[0][0].details.jobId, quick.details.jobId);
+    await pi.run("pi-background-cancel", { jobId: slow.details.jobId });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a completion and a stop notice held at quit reach a resumed session on their branch only, once", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-tree-"));
+  try {
+    const first = onTree(cwd);
+    const { launched, other } = fork(first.session);
+    const done = await first.run("pi-background", { command: "sleep 0.3; echo held result", name: "done" });
+    const cut = await first.run("pi-background", { command: "sleep 30" });
+    first.tree(other);
+    await settled(done.details.jobId);
+    await until(() => first.notices.length === 1);
+    await first.handlers.session_shutdown({ reason: "quit" });
+    assert.equal(first.sent.length, 0);
+    jobs().clear();
+
+    const second = onTree(cwd, first.session);
+    assert.equal(second.sent.length, 0);
+    assert.equal(second.status.at(-1), "bg 2 waiting on another branch · /bg");
+    assert.match((await second.run("pi-background-log", { jobId: done.details.jobId })).content[0].text, /completed[\s\S]*held result/);
+    // Quitting again holds nothing twice.
+    const entries = second.session.getEntries().length;
+    await second.handlers.session_shutdown({ reason: "quit" });
+    assert.equal(second.session.getEntries().length, entries);
+    jobs().clear();
+
+    const third = onTree(cwd, first.session);
+    third.tree(launched);
+    assert.deepEqual(third.sent.map(([message, options]) => [message.details.jobId, message.details.status, options.triggerTurn]), [
+      [done.details.jobId, "completed", true],
+      [cut.details.jobId, "cancelled", false],
+    ]);
+    assert.match(third.sent[0][0].content, /held result/);
+    assert.match(third.sent[1][0].content, /was stopped/);
+    await third.handlers.session_shutdown({ reason: "quit" });
+    jobs().clear();
+    // Delivered on one branch: a resume on any branch does not give it again.
+    first.session.branch(other);
+    const fourth = onTree(cwd, first.session);
+    fourth.tree(launched);
+    assert.equal(fourth.sent.length, 0);
+    await fourth.handlers.session_shutdown({ reason: "quit" });
+  } finally {
+    jobs().clear();
     await rm(cwd, { recursive: true, force: true });
   }
 });

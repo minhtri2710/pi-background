@@ -10,9 +10,9 @@ import { registerBash } from "./bash-tool.ts";
 import { registerJobUi } from "./job-ui.ts";
 
 export default function (pi: ExtensionAPI) {
-	const session: Session = { shuttingDown: false };
+	const session: Session = { shuttingDown: false, inRun: false };
 	const jobs = createJobs(pi, session);
-	const { state, updateStatus, sendCompletion, sendWake, sendStopped, cancel, start, sessionJobs } = jobs;
+	const { state, updateStatus, sendCompletion, sendWake, flush, stopPolling, holdCompletion, holdStopped, restoreHeld, cancel, start, sessionJobs } = jobs;
 
 	pi.registerTool({ ...TOOL_EXPOSURE,
 		name: TOOL_NAMES.start,
@@ -223,11 +223,17 @@ export default function (pi: ExtensionAPI) {
 		session.ctx = ctx;
 		workerTools.offer();
 		state.runtime = { sessionId: session.sessionId, updateStatus, sendCompletion, sendWake };
-		updateStatus();
-		for (const job of state.jobs.values()) {
-			if (job.sessionId === session.sessionId && job.completionReady && job.announceOnFinish && !job.completionSent) sendCompletion(job);
-		}
+		restoreHeld();
+		flush();
 	});
+	pi.on("agent_start", () => {
+		session.inRun = true;
+	});
+	pi.on("agent_settled", () => {
+		session.inRun = false;
+		flush();
+	});
+	pi.on("session_tree", flush);
 
 	pi.on("session_shutdown", async (event) => {
 		session.shuttingDown = true;
@@ -236,11 +242,12 @@ export default function (pi: ExtensionAPI) {
 		for (const job of state.jobs.values()) {
 			if ((!session.sessionId || job.sessionId === session.sessionId) && job.status === "running" && !(event.reason === "reload" && job.surviveReload)) {
 				// Only this session's jobs, and not one a cancel or timeout is already stopping.
-				if (job.sessionId === session.sessionId && !job.stopping) sendStopped(job, event.reason);
+				if (job.sessionId === session.sessionId && !job.stopping) holdStopped(job, event.reason);
 				stopping.push(cancel(job, false) || Promise.resolve());
 				finishing.push(job.finished);
-			}
+			} else if (event.reason !== "reload" && job.sessionId === session.sessionId) holdCompletion(job);
 		}
+		stopPolling();
 		session.ui?.setStatus("background-bash", undefined);
 		session.ui = undefined;
 		session.sessionId = undefined;

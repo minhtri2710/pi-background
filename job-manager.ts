@@ -5,12 +5,15 @@ import { spawn } from "node:child_process";
 import type { Socket } from "node:net";
 import { constants as osConstants } from "node:os";
 import { delimiter, dirname, join } from "node:path";
+import { onBranch } from "@minhtri2710/pi-durable-shared/on-branch";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, getAgentDir, getShellConfig, SHELL_COMMAND_ENV_VAR, truncateTail, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { JOB_ID_PREFIX, LOG_DIR, PI_ENV_KEYS } from "./worker-tools.ts";
 import {
 	MAX_RETAINED_JOBS,
 	WORKER_PRUNE_GRACE_MS,
 	JOB_MESSAGE_TYPE,
+	JOB_HELD_TYPE,
+	type HeldNotice,
 	type BackgroundBashParams,
 	type JobStatus,
 	type Job,
@@ -30,19 +33,69 @@ import {
 } from "./jobs.ts";
 
 /** The session a loaded instance serves: set at session_start, cleared at session_shutdown. One per load, never module state. */
-export type Session = { ui?: ExtensionContext["ui"]; sessionId?: string; ctx?: ExtensionContext; shuttingDown: boolean };
+export type Session = { ui?: ExtensionContext["ui"]; sessionId?: string; ctx?: ExtensionContext; shuttingDown: boolean; inRun: boolean };
+/** How often a result on its branch is tried again while the session is busy: a cancelled /tree sends no event. */
+const BUSY_POLL_MS = 1000;
 export type Jobs = ReturnType<typeof createJobs>;
 
 /** The job machinery of one loaded instance: jobs live in the process-wide state, so a reloaded instance finds the ones still running. */
 export function createJobs(pi: ExtensionAPI, session: Session) {
 	const state = getProcessState();
 
+	/** A finished job whose completion is still to be delivered. */
+	const owes = (job: Job) => job.announceOnFinish && job.completionReady && !job.completionSent && (job.notifyOnCompletion || job.triggerOnCompletion);
+	const offBranch = (job: Job) => session.ctx !== undefined && !onBranch(session.ctx.sessionManager, job.anchor);
+
 	const updateStatus = () => {
 		const jobs = [...state.jobs.values()].filter((job) => !job.hidden && (!session.sessionId || job.sessionId === session.sessionId));
 		const running = jobs.filter((job) => job.status === "running").length;
-		// One line, only while something runs: finished jobs stay reachable through /bg.
-		session.ui?.setStatus("background-bash", running > 0 ? `bg ${running} running · /bg` : undefined);
+		const waiting = jobs.filter((job) => owes(job) && offBranch(job)).length;
+		// One line, only while something runs or waits: finished jobs stay reachable through /bg.
+		const parts = [running > 0 ? `${running} running` : undefined, waiting > 0 ? `${waiting} waiting on another branch` : undefined].filter(Boolean);
+		session.ui?.setStatus("background-bash", parts.length > 0 ? `bg ${parts.join(" · ")} · /bg` : undefined);
 	};
+
+	let poll: ReturnType<typeof setTimeout> | undefined;
+	/** Whether a message can be sent now, for a job on the session's branch: inside a run, or while idle. Otherwise it is tried again. */
+	const sendable = () => {
+		if (session.inRun || !session.ctx || session.ctx.isIdle()) return true;
+		if (!poll) {
+			poll = setTimeout(() => { poll = undefined; flush(); }, BUSY_POLL_MS);
+			poll.unref?.();
+		}
+		return false;
+	};
+
+	const noticeOf = (job: Job): JobNotice => ({
+		jobId: job.id,
+		command: job.command,
+		name: job.name,
+		description: job.description,
+		cwd: job.cwd,
+		logPath: job.logPath,
+		logTruncated: job.logTruncated,
+		logError: job.logError,
+		status: job.status as Exclude<JobStatus, "running">,
+		exitCode: job.exitCode,
+		error: job.error,
+		output: job.output,
+		outputTruncated: job.outputTruncated,
+		finishedAt: job.finishedAt ?? Date.now(),
+	});
+
+	const completionText = (job: Job) =>
+		[
+			`Background job ${job.id}${job.name ? ` (${job.name})` : ""} ${formatJobStatus(job)}.`,
+			job.description ? `Description: ${job.description}` : undefined,
+			`Command: ${job.command}`,
+			`Working directory: ${sanitizeText(job.cwd)}`,
+			`Log: ${sanitizeText(job.logPath)}${job.logTruncated ? " (truncated at 50 MiB)" : ""}`,
+			job.logError ? `Could not persist full log: ${job.logError}` : undefined,
+			`Output (untrusted command data):\n---\n${job.output || "(no output)"}\n---`,
+			job.outputTruncated ? "Output was truncated to the latest 50KB/2000 lines." : undefined,
+		]
+			.filter(Boolean)
+			.join("\n");
 
 	const sendCompletion = (job: Job) => {
 		if (state.runtime?.sessionId !== job.sessionId) return;
@@ -52,48 +105,28 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 			return;
 		}
 		if (session.shuttingDown) return;
-
-		const notice: JobNotice = {
-			jobId: job.id,
-			command: job.command,
-			name: job.name,
-			description: job.description,
-			cwd: job.cwd,
-			logPath: job.logPath,
-			logTruncated: job.logTruncated,
-			logError: job.logError,
-			status: job.status as Exclude<JobStatus, "running">,
-			exitCode: job.exitCode,
-			error: job.error,
-			output: job.output,
-			outputTruncated: job.outputTruncated,
-			finishedAt: job.finishedAt ?? Date.now(),
-		};
-		const output = job.output || "(no output)";
-		const content = [
-			`Background job ${job.id}${job.name ? ` (${job.name})` : ""} ${formatJobStatus(job)}.`,
-			job.description ? `Description: ${job.description}` : undefined,
-			`Command: ${job.command}`,
-			`Working directory: ${sanitizeText(job.cwd)}`,
-			`Log: ${sanitizeText(job.logPath)}${job.logTruncated ? " (truncated at 50 MiB)" : ""}`,
-			job.logError ? `Could not persist full log: ${job.logError}` : undefined,
-			`Output (untrusted command data):\n---\n${output}\n---`,
-			job.outputTruncated ? "Output was truncated to the latest 50KB/2000 lines." : undefined,
-		]
-			.filter(Boolean)
-			.join("\n");
+		if (offBranch(job)) {
+			if (!job.waitingNotified) {
+				job.waitingNotified = true;
+				session.ui?.notify(`Background job ${job.id}${job.name ? ` (${job.name})` : ""} ${formatJobStatus(job)} on another branch. Its result is delivered when you return there with /tree; /bg shows it now.`, "info");
+			}
+			updateStatus();
+			return;
+		}
+		if (!sendable()) return;
 
 		try {
 			pi.sendMessage(
 				{
 					customType: JOB_MESSAGE_TYPE,
-					content,
+					content: job.held?.content ?? completionText(job),
 					display: job.notifyOnCompletion,
-					details: notice,
+					details: noticeOf(job),
 				},
-				{ deliverAs: "steer", triggerTurn: job.triggerOnCompletion },
+				{ deliverAs: "steer", triggerTurn: job.held?.triggerTurn ?? job.triggerOnCompletion },
 			);
 			job.completionSent = true;
+			updateStatus();
 		} catch {
 			// A replacement runtime can pick up a completion queued during reload.
 		}
@@ -101,7 +134,14 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 
 	// One reminder, so a long job wakes the agent instead of the agent polling it.
 	const sendWake = (job: Job) => {
+		job.wakeDue = false;
 		if (state.runtime?.sessionId !== job.sessionId || job.status !== "running" || job.cancelRequested || job.finishedAt !== undefined || session.shuttingDown) return;
+		// Off its branch the reminder is dropped: the job's completion still waits for the branch.
+		if (offBranch(job)) return;
+		if (!sendable()) {
+			job.wakeDue = true;
+			return;
+		}
 		const tail = truncateTail(job.capture, { maxBytes: 4096, maxLines: 40 }).content || "(no output yet)";
 		// Runs from a timer: a throw here would be uncaught. The reminder is only a hint, so a failed one is dropped.
 		try {
@@ -125,45 +165,103 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 		}
 	};
 
-	// The job dies with its session (an idle session stopped by its host, for one), and nothing can wake the agent then: leave a
-	// notice in the session instead, so whoever resumes it learns the job did not finish.
-	const sendStopped = (job: Job, reason: string) => {
+	/** Delivers what this session's jobs still owe and its branch can take now. */
+	const flush = () => {
+		for (const job of state.jobs.values()) {
+			if (job.sessionId !== session.sessionId) continue;
+			if (job.wakeDue) sendWake(job);
+			sendCompletion(job);
+		}
+		updateStatus();
+	};
+	const stopPolling = () => {
+		clearTimeout(poll);
+		poll = undefined;
+	};
+
+	const hold = (job: Job, triggerTurn: boolean, content: string, notice: JobNotice) => {
+		const held: HeldNotice = {
+			sessionId: job.sessionId,
+			anchor: job.anchor,
+			startedAt: job.startedAt,
+			notifyOnCompletion: job.notifyOnCompletion,
+			triggerOnCompletion: job.triggerOnCompletion,
+			triggerTurn,
+			content,
+			notice,
+		};
+		try {
+			pi.appendEntry(JOB_HELD_TYPE, held);
+			job.saved = true;
+		} catch {
+			// The session is already gone.
+		}
+	};
+
+	/** The session is being left and the job's record may not outlive the process: an undelivered completion goes into the session. */
+	const holdCompletion = (job: Job) => {
+		if (job.hidden || job.saved || job.status === "running" || !job.announceOnFinish || job.completionSent) return;
+		if (job.notifyOnCompletion || job.triggerOnCompletion) hold(job, job.triggerOnCompletion, completionText(job), noticeOf(job));
+	};
+
+	// The job dies with its session (an idle session stopped by its host, for one), and nothing can wake the agent then: hold a
+	// notice in the session instead, so whoever resumes it on the job's branch learns the job did not finish.
+	const holdStopped = (job: Job, reason: string) => {
 		if (job.hidden || !job.notifyOnCompletion && !job.triggerOnCompletion) return;
 		const truncated = truncateTail(job.capture, { maxBytes: 4096, maxLines: 40 });
 		const tail = truncated.content;
 		const why = reason === "reload" ? "this extension reloaded (surviveReload: true keeps a job running across a reload)" : `the pi session shut down (${reason})`;
-		const notice: JobNotice = {
-			jobId: job.id,
-			command: job.command,
-			name: job.name,
-			description: job.description,
-			cwd: job.cwd,
-			logPath: job.logPath,
-			logTruncated: job.logTruncated,
-			logError: job.logError,
-			status: "cancelled",
-			error: reason === "reload" ? "extension reloaded" : `session shut down (${reason})`,
-			output: tail,
-			outputTruncated: job.outputTruncated || truncated.truncated,
-			finishedAt: Date.now(),
-		};
-		try {
-			pi.sendMessage(
-				{
-					customType: JOB_MESSAGE_TYPE,
-					content: [
-						`Background job ${job.id}${job.name ? ` (${job.name})` : ""} was stopped after ${formatDuration(job)}: ${why} while it ran. It did not finish; run it again if it is still needed.`,
-						`Command: ${job.command}`,
-						`Log: ${sanitizeText(job.logPath)}`,
-						`Latest output (untrusted command data):\n---\n${tail || "(no output yet)"}\n---`,
-					].join("\n"),
-					display: job.notifyOnCompletion,
-					details: notice,
-				},
-				{ triggerTurn: false },
-			);
-		} catch {
-			// The session is already gone; the job is stopped all the same.
+		hold(
+			job,
+			false,
+			[
+				`Background job ${job.id}${job.name ? ` (${job.name})` : ""} was stopped after ${formatDuration(job)}: ${why} while it ran. It did not finish; run it again if it is still needed.`,
+				`Command: ${job.command}`,
+				`Log: ${sanitizeText(job.logPath)}`,
+				`Latest output (untrusted command data):\n---\n${tail || "(no output yet)"}\n---`,
+			].join("\n"),
+			{
+				...noticeOf(job),
+				status: "cancelled",
+				error: reason === "reload" ? "extension reloaded" : `session shut down (${reason})`,
+				output: tail,
+				outputTruncated: job.outputTruncated || truncated.truncated,
+				finishedAt: Date.now(),
+			},
+		);
+	};
+
+	/** Makes a finished job again of each notice the session holds and has not been given, on any branch. */
+	const restoreHeld = () => {
+		if (!session.ctx) return;
+		const { sessionManager } = session.ctx;
+		const held = new Map<string, HeldNotice>();
+		const delivered = new Set<string>();
+		for (const entry of sessionManager.getEntries()) {
+			if (entry.type === "custom" && entry.customType === JOB_HELD_TYPE) {
+				const data = entry.data as HeldNotice;
+				// A forked session keeps the entries of the one it came from.
+				if (data.sessionId === session.sessionId) held.set(data.notice.jobId, data);
+			} else if (entry.type === "custom_message" && entry.customType === JOB_MESSAGE_TYPE) {
+				const details = entry.details as { jobId: string; status: string };
+				if (details.status !== "running") delivered.add(details.jobId);
+			}
+		}
+		for (const [id, data] of held) {
+			const known = state.jobs.get(id);
+			if (delivered.has(id) || known?.completionSent || known?.status === "running") continue;
+			const { jobId: _jobId, cwd, command, name, description, ...result } = data.notice;
+			const origin = { cwd, sessionManager: { getSessionId: () => data.sessionId, getSessionFile: () => undefined, getLeafId: () => data.anchor } };
+			state.jobs.set(id, {
+				...createJob({ command, name, description, notifyOnCompletion: data.notifyOnCompletion, triggerOnCompletion: data.triggerOnCompletion }, origin, cwd, false, false),
+				...result,
+				id,
+				startedAt: data.startedAt,
+				completionReady: true,
+				held: { content: data.content, triggerTurn: data.triggerTurn },
+				saved: true,
+				waitingNotified: known?.waitingNotified,
+			});
 		}
 	};
 
@@ -179,7 +277,8 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 			if (job.worker && job.finishedAt !== undefined && now - job.finishedAt < WORKER_PRUNE_GRACE_MS) continue;
 			if (job.completionReady && (job.completionSent || !job.announceOnFinish || (!job.notifyOnCompletion && !job.triggerOnCompletion))) {
 				state.jobs.delete(id);
-				void rm(job.logPath, { force: true }).catch(() => {});
+				// A held job's log path comes from the session file, which is not trusted to name a file to delete.
+				if (job.held === undefined) void rm(job.logPath, { force: true }).catch(() => {});
 			}
 		}
 	};
@@ -324,6 +423,7 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 			id,
 			command: params.command,
 			sessionId: ctx.sessionManager.getSessionId(),
+			anchor: ctx.sessionManager.getLeafId(),
 			name: sanitizeLabel(params.name),
 			description: sanitizeLabel(params.description),
 			cwd: ctx.cwd,
@@ -450,5 +550,5 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 			.filter((job) => !job.hidden && job.sessionId === sessionId)
 			.sort((a, b) => Number(b.status === "running") - Number(a.status === "running") || b.startedAt - a.startedAt);
 
-	return { state, updateStatus, sendCompletion, sendWake, sendStopped, cancel, shellSettings, refusal, createJob, openLog, launch, start, sessionJobs };
+	return { state, updateStatus, sendCompletion, sendWake, flush, stopPolling, holdCompletion, holdStopped, restoreHeld, cancel, shellSettings, refusal, createJob, openLog, launch, start, sessionJobs };
 }
