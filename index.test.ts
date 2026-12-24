@@ -1373,14 +1373,21 @@ test("a completion and a stop notice held at quit reach a resumed session on the
 test("a held entry that is malformed is skipped, and what is read back is cleaned and never names a file to delete", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "bg-tree-"));
   try {
-    jobs().clear();
     const session = SessionManager.inMemory(cwd), named = join(cwd, "named"), jobId = "bg-00000000-0000-4000-8000-000000000000";
     await writeFile(named, "kept");
     const notice = { jobId, command: "true", cwd, logPath: named, status: "completed", output: "a\u001b]0;title\u0007b\u200bc", outputTruncated: false, logTruncated: false, finishedAt: 1 };
     const held = { sessionId: session.getSessionId(), anchor: null, startedAt: 0, notifyOnCompletion: true, triggerOnCompletion: true, triggerTurn: false, content: "held", notice };
-    for (const data of [undefined, null, 1, {}, { ...held, notice: null }, { ...held, notice: { ...notice, jobId: "\u001b[2J" } }, { ...held, notice: { ...notice, status: "running" } }, { ...held, notice: { ...notice, name: 1 } },
-      { ...held, startedAt: "0" }, { ...held, startedAt: undefined }, { ...held, notice: { ...notice, finishedAt: null } }, { ...held, notice: { ...notice, finishedAt: Infinity } },
-      { ...held, notifyOnCompletion: 1 }, { ...held, triggerOnCompletion: "false" }, { ...held, triggerTurn: undefined }, { ...held, notice: { ...notice, outputTruncated: 0 } }, { ...held, notice: { ...notice, logTruncated: null } }]) session.appendCustomEntry("background-bash-held", data);
+    // One wrong value each, and an id of its own, so that no entry stands in for another.
+    const wrong: [Record<string, unknown>, Record<string, unknown>][] = [
+      [{ sessionId: 1 }, {}], [{ content: 1 }, {}], [{}, { command: 1 }], [{}, { cwd: 1 }], [{}, { logPath: 1 }], [{}, { output: 1 }],
+      [{}, { name: 1 }], [{}, { description: 1 }], [{}, { error: 1 }], [{}, { logError: 1 }],
+      [{}, { jobId: "\u001b[2J" }], [{}, { jobId: ["bg-00000000-0000-4000-8000-000000000001"] }], [{}, { status: "running" }],
+      [{ anchor: 1 }, {}], [{}, { exitCode: "0" }],
+      [{ startedAt: "0" }, {}], [{ startedAt: undefined }, {}], [{}, { finishedAt: null }], [{}, { finishedAt: Infinity }],
+      [{ notifyOnCompletion: 1 }, {}], [{ triggerOnCompletion: "false" }, {}], [{ triggerTurn: undefined }, {}], [{}, { outputTruncated: 0 }], [{}, { logTruncated: null }],
+    ];
+    const malformed = wrong.map(([entry, part], index) => ({ ...held, ...entry, notice: { ...notice, jobId: `bg-00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`, ...part } }));
+    for (const data of [undefined, null, 1, {}, { ...held, notice: null }, ...malformed]) session.appendCustomEntry("background-bash-held", data);
     session.appendCustomMessageEntry("background-bash", "no details", false);
     session.appendCustomEntry("background-bash-held", held);
     const pi = onTree(cwd, session);
