@@ -1377,7 +1377,9 @@ test("a held entry that is malformed is skipped, and what is read back is cleane
     await writeFile(named, "kept");
     const notice = { jobId, command: "true", cwd, logPath: named, status: "completed", output: "a\u001b]0;title\u0007b\u200bc", outputTruncated: false, logTruncated: false, finishedAt: 1 };
     const held = { sessionId: session.getSessionId(), anchor: null, startedAt: 0, notifyOnCompletion: true, triggerOnCompletion: true, triggerTurn: false, content: "held", notice };
-    for (const data of [undefined, null, 1, {}, { ...held, notice: null }, { ...held, notice: { ...notice, jobId: "\u001b[2J" } }, { ...held, notice: { ...notice, status: "running" } }, { ...held, notice: { ...notice, name: 1 } }]) session.appendCustomEntry("background-bash-held", data);
+    for (const data of [undefined, null, 1, {}, { ...held, notice: null }, { ...held, notice: { ...notice, jobId: "\u001b[2J" } }, { ...held, notice: { ...notice, status: "running" } }, { ...held, notice: { ...notice, name: 1 } },
+      { ...held, startedAt: "0" }, { ...held, startedAt: undefined }, { ...held, notice: { ...notice, finishedAt: null } }, { ...held, notice: { ...notice, finishedAt: Infinity } },
+      { ...held, notifyOnCompletion: 1 }, { ...held, triggerOnCompletion: "false" }, { ...held, triggerTurn: undefined }, { ...held, notice: { ...notice, outputTruncated: 0 } }, { ...held, notice: { ...notice, logTruncated: null } }]) session.appendCustomEntry("background-bash-held", data);
     session.appendCustomMessageEntry("background-bash", "no details", false);
     session.appendCustomEntry("background-bash-held", held);
     const pi = onTree(cwd, session);

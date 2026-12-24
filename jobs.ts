@@ -196,6 +196,9 @@ export function readHeld(data: unknown): HeldNotice | undefined {
 	if (!strings.every((value) => typeof value === "string") || !optional.every((value) => value === undefined || typeof value === "string")) return undefined;
 	// The id is shown as it is.
 	if (typeof notice.jobId !== "string" || !/^bg-[0-9a-f-]{36}$/.test(notice.jobId) || !["completed", "failed", "cancelled"].includes(notice.status)) return undefined;
+	if (![held.startedAt, notice.finishedAt].every((value) => Number.isFinite(value))) return undefined;
+	const flags = [held.notifyOnCompletion, held.triggerOnCompletion, held.triggerTurn, notice.outputTruncated, notice.logTruncated];
+	if (!flags.every((value) => typeof value === "boolean")) return undefined;
 	if (held.anchor !== null && typeof held.anchor !== "string") return undefined;
 	if (notice.exitCode !== undefined && typeof notice.exitCode !== "number") return undefined;
 	return { ...held, notice: { ...notice, output: sanitizeText(notice.output) } };
