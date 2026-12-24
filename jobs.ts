@@ -186,6 +186,21 @@ export interface HeldNotice {
 	notice: JobNotice;
 }
 
+/** A JOB_HELD_TYPE entry's data read back from the session file, its output cleaned for display; undefined when it is not one. */
+export function readHeld(data: unknown): HeldNotice | undefined {
+	const held = data as HeldNotice | null | undefined;
+	const notice = held?.notice;
+	if (!held || !notice) return undefined;
+	const strings = [held.sessionId, held.content, notice.command, notice.cwd, notice.logPath, notice.output];
+	const optional = [notice.name, notice.description, notice.error, notice.logError];
+	if (!strings.every((value) => typeof value === "string") || !optional.every((value) => value === undefined || typeof value === "string")) return undefined;
+	// The id is shown as it is.
+	if (typeof notice.jobId !== "string" || !/^bg-[0-9a-f-]{36}$/.test(notice.jobId) || !["completed", "failed", "cancelled"].includes(notice.status)) return undefined;
+	if (held.anchor !== null && typeof held.anchor !== "string") return undefined;
+	if (notice.exitCode !== undefined && typeof notice.exitCode !== "number") return undefined;
+	return { ...held, notice: { ...notice, output: sanitizeText(notice.output) } };
+}
+
 export type JobMessageDetails = JobNotice | (StartDetails & { elapsed: string });
 
 interface RuntimeState {

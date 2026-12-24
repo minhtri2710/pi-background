@@ -1368,3 +1368,29 @@ test("a completion and a stop notice held at quit reach a resumed session on the
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("a held entry that is malformed is skipped, and what is read back is cleaned and never names a file to delete", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-tree-"));
+  try {
+    jobs().clear();
+    const session = SessionManager.inMemory(cwd), named = join(cwd, "named"), jobId = "bg-00000000-0000-4000-8000-000000000000";
+    await writeFile(named, "kept");
+    const notice = { jobId, command: "true", cwd, logPath: named, status: "completed", output: "a\u001b]0;title\u0007b\u200bc", outputTruncated: false, logTruncated: false, finishedAt: 1 };
+    const held = { sessionId: session.getSessionId(), anchor: null, startedAt: 0, notifyOnCompletion: true, triggerOnCompletion: true, triggerTurn: false, content: "held", notice };
+    for (const data of [undefined, null, 1, {}, { ...held, notice: null }, { ...held, notice: { ...notice, jobId: "\u001b[2J" } }, { ...held, notice: { ...notice, status: "running" } }, { ...held, notice: { ...notice, name: 1 } }]) session.appendCustomEntry("background-bash-held", data);
+    session.appendCustomMessageEntry("background-bash", "no details", false);
+    session.appendCustomEntry("background-bash-held", held);
+    const pi = onTree(cwd, session);
+    assert.deepEqual(pi.sent.map(([message]) => message.details.jobId), [jobId]);
+    assert.doesNotMatch(pi.sent[0][0].details.output, /[\u001b\u0007\u200b]/);
+    // Pruned like any delivered job, which leaves the file it names.
+    const quietly = await Promise.all(Array.from({ length: 101 }, () => pi.run("pi-background", { command: "true", ...quiet })));
+    for (const { details } of quietly) await settled(details.jobId);
+    await until(() => !jobs().has(jobId));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(await readFile(named, "utf8"), "kept");
+  } finally {
+    jobs().clear();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

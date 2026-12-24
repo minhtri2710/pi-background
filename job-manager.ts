@@ -14,6 +14,7 @@ import {
 	JOB_MESSAGE_TYPE,
 	JOB_HELD_TYPE,
 	type HeldNotice,
+	readHeld,
 	type BackgroundBashParams,
 	type JobStatus,
 	type Job,
@@ -239,12 +240,12 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 		const delivered = new Set<string>();
 		for (const entry of sessionManager.getEntries()) {
 			if (entry.type === "custom" && entry.customType === JOB_HELD_TYPE) {
-				const data = entry.data as HeldNotice;
+				const data = readHeld(entry.data);
 				// A forked session keeps the entries of the one it came from.
-				if (data.sessionId === session.sessionId) held.set(data.notice.jobId, data);
+				if (data && data.sessionId === session.sessionId) held.set(data.notice.jobId, data);
 			} else if (entry.type === "custom_message" && entry.customType === JOB_MESSAGE_TYPE) {
-				const details = entry.details as { jobId: string; status: string };
-				if (details.status !== "running") delivered.add(details.jobId);
+				const details = entry.details as { jobId: string; status: string } | undefined;
+				if (details && details.status !== "running") delivered.add(details.jobId);
 			}
 		}
 		for (const [id, data] of held) {
