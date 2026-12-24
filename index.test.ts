@@ -6,7 +6,8 @@ import test from "node:test";
 import { workerExtensions } from "@minhtri2710/pi-durable-shared/worker-extensions";
 import { RELOAD_GRACE_MS } from "@minhtri2710/pi-durable-shared/reload-grace";
 import background from "./index.ts";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 
 /** A session with no entries: every anchor is on its branch. */
 const tree = { getLeafId: () => null, getEntry: () => undefined, getBranch: () => [], getEntries: () => [] };
@@ -1392,6 +1393,215 @@ test("a held entry that is malformed is skipped, and what is read back is cleane
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(await readFile(named, "utf8"), "kept");
   } finally {
+    jobs().clear();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a fork that holds the launch and the held entry gets nothing, and the session it came from still gets the result once", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-tree-"));
+  try {
+    const first = onTree(cwd);
+    const { launched, other } = fork(first.session);
+    const { details: { jobId } } = await first.run("pi-background", { command: "sleep 0.3" });
+    first.tree(other);
+    await settled(jobId);
+    await first.handlers.session_shutdown({ reason: "fork" });
+    const copy = SessionManager.inMemory(cwd, undefined, structuredClone(first.session.getEntries()));
+    assert.notEqual(copy.getSessionId(), first.session.getSessionId());
+    assert.ok(copy.getEntry(launched) && copy.getEntries().some((entry) => entry.type === "custom" && entry.customType === "background-bash-held"));
+
+    // The same process, which still has the job, and then a new one, which has the copied entry only.
+    for (const restarted of [false, true]) {
+      if (restarted) jobs().clear();
+      const forked = onTree(cwd, copy);
+      forked.tree(launched);
+      assert.equal(forked.sent.length, 0);
+      assert.match((await forked.run("pi-background-list", {})).content[0].text, /No background jobs/);
+      await forked.handlers.session_shutdown({ reason: "resume" });
+    }
+
+    jobs().clear();
+    const back = onTree(cwd, first.session);
+    back.tree(launched);
+    back.tree(other);
+    back.tree(launched);
+    assert.deepEqual(back.sent.map(([message]) => message.details.jobId), [jobId]);
+    await back.handlers.session_shutdown({ reason: "quit" });
+  } finally {
+    jobs().clear();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a surviveReload job that finishes off its branch between two reloads is delivered once on return", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-tree-"));
+  try {
+    const before = onTree(cwd);
+    const { launched, other } = fork(before.session);
+    const { details: { jobId } } = await before.run("pi-background", { command: "while [ ! -e go ]; do sleep 0.05; done; echo survived", surviveReload: true });
+    before.tree(other);
+    await before.handlers.session_shutdown({ reason: "reload" });
+    const during = onTree(cwd, before.session);
+    assert.equal(jobs().get(jobId).status, "running");
+    await writeFile(join(cwd, "go"), "");
+    await settled(jobId);
+    await until(() => during.notices.length === 1);
+    await during.handlers.session_shutdown({ reason: "reload" });
+    const after = onTree(cwd, before.session);
+    assert.equal(after.status.at(-1), "bg 1 waiting on another branch · /bg");
+    after.tree(launched);
+    after.tree(other);
+    after.tree(launched);
+    const sent = [before, during, after].flatMap((pi) => pi.sent);
+    assert.deepEqual(sent.map(([message]) => [message.details.jobId, message.details.status]), [[jobId, "completed"]]);
+    assert.match(sent[0][0].content, /survived/);
+    await after.handlers.session_shutdown({ reason: "quit" });
+  } finally {
+    jobs().clear();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("of two branches that both hold the launch, only the first one current gets the result, also after a restart", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-tree-"));
+  try {
+    for (const restarted of [false, true]) {
+      let pi = onTree(cwd);
+      const { launched, other } = fork(pi.session);
+      const { details: { jobId } } = await pi.run("pi-background", { command: "sleep 0.3" });
+      const left = pi.session.appendCustomEntry("mark");
+      pi.session.branch(launched);
+      const right = pi.session.appendCustomEntry("mark");
+      pi.tree(other);
+      await settled(jobId);
+      if (restarted) {
+        await pi.handlers.session_shutdown({ reason: "quit" });
+        jobs().clear();
+        pi = onTree(cwd, pi.session);
+      }
+      pi.tree(left);
+      assert.deepEqual(pi.sent.map(([message]) => message.details.jobId), [jobId]);
+      pi.tree(right);
+      assert.equal(pi.sent.length, 1);
+      await pi.handlers.session_shutdown({ reason: "quit" });
+      jobs().clear();
+      const resumed = onTree(cwd, pi.session);
+      resumed.tree(right);
+      assert.equal(resumed.sent.length, 0);
+      await resumed.handlers.session_shutdown({ reason: "quit" });
+    }
+  } finally {
+    jobs().clear();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("the busy retry leaves no timer once nothing is owed, or after shutdown", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-tree-"));
+  const pending = new Set<unknown>();
+  const { setTimeout: set, clearTimeout: clear } = globalThis;
+  // The retry is the only one-second timer here.
+  t.mock.method(globalThis, "setTimeout", (run: () => void, ms?: number) => {
+    const timer: NodeJS.Timeout = set(() => { pending.delete(timer); run(); }, ms);
+    if (ms === 1000) pending.add(timer);
+    return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", (timer: NodeJS.Timeout) => { pending.delete(timer); clear(timer); });
+  const wait = (ms: number) => new Promise((resolve) => set(resolve, ms));
+  try {
+    const pi = onTree(cwd);
+    const busyResult = async () => {
+      pi.state.idle = false;
+      const { details: { jobId } } = await pi.run("pi-background", { command: "true" });
+      await settled(jobId);
+      await until(() => pending.size === 1);
+    };
+    await busyResult();
+    pi.state.idle = true;
+    await until(() => pi.sent.length === 1, 3000);
+    await wait(1200);
+    assert.equal(pending.size, 0);
+
+    await busyResult();
+    // A reload keeps the job's record, so a retry left behind would have something to send.
+    await pi.handlers.session_shutdown({ reason: "reload" });
+    assert.equal(pending.size, 0);
+    pi.state.idle = true;
+    await wait(1200);
+    assert.equal(pi.sent.length, 1);
+  } finally {
+    jobs().clear();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("in a real Pi session a failed and an aborted run each settle, so a result still waits out a compaction after them", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-tree-"));
+  const agentDir = join(cwd, "agent");
+  let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  try {
+    const faux = fauxProvider({ provider: "faux", models: [{ id: "a" }] });
+    const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false, keepRecentTokens: 1 } });
+    let api: any, ctx: any;
+    const events: string[] = [];
+    const resourceLoader = new DefaultResourceLoader({
+      cwd, agentDir, settingsManager, noExtensions: true, noSkills: true,
+      extensionFactories: [(pi) => {
+        background({ ...pi, registerTool: (tool: any) => { if (tool.name === "pi-background") api = tool; pi.registerTool(tool); } });
+        pi.on("session_start", (_event, started) => { ctx = started; });
+        pi.on("agent_start", () => { events.push("start"); });
+        pi.on("agent_settled", () => { events.push("settled"); });
+      }],
+    });
+    await resourceLoader.reload();
+    const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+    modelRuntime.registerNativeProvider(faux.provider);
+    await modelRuntime.refresh({ allowNetwork: false });
+    ({ session } = await createAgentSession({ cwd, agentDir, modelRuntime, model: faux.getModel("a"), thinkingLevel: "off", resourceLoader, sessionManager: SessionManager.inMemory(cwd), settingsManager, noTools: "all" }));
+    await session.bindExtensions({});
+    const delivered = () => session!.sessionManager.getEntries().filter((entry) => entry.type === "custom_message" && entry.customType === "background-bash").length;
+
+    const failed = async () => {
+      faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "boom" })]);
+      await session!.prompt("fail ".repeat(100));
+    };
+    const aborted = async () => {
+      let requested = false;
+      faux.setResponses([(_context, options) => new Promise((resolve) => {
+        requested = true;
+        options!.signal!.addEventListener("abort", () => resolve(fauxAssistantMessage("", { stopReason: "aborted" })));
+      })]);
+      const running = session!.prompt("abort ".repeat(100));
+      await until(() => requested);
+      await session!.abort();
+      await running;
+    };
+    for (const [index, run] of [failed, aborted].entries()) {
+      // A finished turn, so that there is something to compact.
+      faux.setResponses([fauxAssistantMessage("done ".repeat(100))]);
+      await session.prompt("work ".repeat(100));
+      events.length = 0;
+      await run();
+      assert.deepEqual(events, ["start", "settled"]);
+      let release: () => void = () => {};
+      const summary = () => new Promise<ReturnType<typeof fauxAssistantMessage>>((resolve) => { release = () => resolve(fauxAssistantMessage("summary")); });
+      // A summary takes one request, or two when the cut splits a turn.
+      faux.setResponses([summary, fauxAssistantMessage("summary")]);
+      let requests = faux.state.callCount;
+      const compacting = session.compact();
+      await until(() => faux.state.callCount > requests);
+      const { details: { jobId } } = await api.execute("t", { command: "true", triggerOnCompletion: false }, undefined, undefined, ctx);
+      await settled(jobId);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(delivered(), index);
+      release();
+      await compacting;
+      await until(() => delivered() === index + 1, 3000);
+    }
+  } finally {
+    await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session?.dispose();
     jobs().clear();
     await rm(cwd, { recursive: true, force: true });
   }
