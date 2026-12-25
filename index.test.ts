@@ -1482,6 +1482,7 @@ test("of two branches that both hold the launch, only the first one current gets
       const right = pi.session.appendCustomEntry("mark");
       pi.tree(other);
       await settled(jobId);
+      await until(() => pi.notices.length === 1);
       if (restarted) {
         await pi.handlers.session_shutdown({ reason: "quit" });
         jobs().clear();
