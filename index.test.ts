@@ -1614,3 +1614,221 @@ test("in a real Pi session a failed and an aborted run each settle, so a result 
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+/** A real Pi session on `manager`, whose turns end when the test releases them. */
+const realPi = async (cwd: string, manager: SessionManager, onSettled = async () => {}) => {
+  const agentDir = join(cwd, "agent");
+  const faux = fauxProvider({ provider: "faux", models: [{ id: "a" }] });
+  const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } });
+  let api: any, ctx: any, release: (() => void) | undefined, held = false;
+  const answer = (_context: unknown, options?: { signal?: AbortSignal }) => new Promise<ReturnType<typeof fauxAssistantMessage>>((resolve) => {
+    if (!held) return resolve(fauxAssistantMessage("done"));
+    held = false;
+    release = () => resolve(fauxAssistantMessage("done"));
+    options?.signal?.addEventListener("abort", () => resolve(fauxAssistantMessage("", { stopReason: "aborted" })));
+  });
+  const resourceLoader = new DefaultResourceLoader({
+    cwd, agentDir, settingsManager, noExtensions: true, noSkills: true,
+    extensionFactories: [(pi) => {
+      pi.on("agent_settled", () => onSettled());
+      background({ ...pi, registerTool: (tool: any) => { if (tool.name === "pi-background") api = tool; pi.registerTool(tool); } });
+      pi.on("session_start", (_event, started) => { ctx = started; });
+    }],
+  });
+  await resourceLoader.reload();
+  const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+  modelRuntime.registerNativeProvider(faux.provider);
+  await modelRuntime.refresh({ allowNetwork: false });
+  faux.setResponses(Array.from({ length: 20 }, () => answer));
+  const { session } = await createAgentSession({ cwd, agentDir, modelRuntime, model: faux.getModel("a"), thinkingLevel: "off", resourceLoader, sessionManager: manager, settingsManager, noTools: "all" });
+  await session.bindExtensions({});
+  const copies = () => manager.getEntries().filter((entry) => entry.type === "custom_message" && entry.customType === "background-bash").length;
+  return {
+    session, copies,
+    /** Starts a turn that stays open until released or aborted. */
+    async turn() {
+      held = true;
+      release = undefined;
+      const running = session.prompt("work");
+      await until(() => release !== undefined);
+      return { running, release: () => release!() };
+    },
+    async job(command = "true") {
+      const { details } = await api.execute("t", { command }, undefined, undefined, ctx);
+      return details.jobId as string;
+    },
+    async finished(command?: string) {
+      await settled(await this.job(command));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    },
+    /** A whole turn, and what it leads to. */
+    async prompt() {
+      await session.prompt("next");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await until(() => session.isIdle);
+    },
+    /** As AgentSessionRuntime.dispose(). */
+    async quit() {
+      await session.abort();
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      session.dispose();
+    },
+  };
+};
+const onRealPi = (name: string, body: (cwd: string, manager: SessionManager) => Promise<void>) =>
+  test(name, async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "bg-queued-"));
+    try {
+      await body(cwd, SessionManager.inMemory(cwd));
+    } finally {
+      jobs().clear();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+/** Reopens the session, which gets the result: once, however many turns follow. */
+const reopenedOnce = async (cwd: string, manager: SessionManager) => {
+  const pi = await realPi(cwd, manager);
+  await until(() => pi.copies() === 1 && pi.session.isIdle);
+  await pi.prompt();
+  assert.equal(pi.copies(), 1);
+  await pi.quit();
+};
+
+onRealPi("a result queued in a turn that takes it is delivered once", async (cwd, manager) => {
+  const pi = await realPi(cwd, manager);
+  const turn = await pi.turn();
+  await pi.finished();
+  assert.equal(pi.copies(), 0);
+  turn.release();
+  await turn.running;
+  await pi.prompt();
+  assert.equal(pi.copies(), 1);
+  await pi.quit();
+  await reopenedOnce(cwd, manager);
+});
+
+onRealPi("a result queued in a running turn when Pi quits arrives when the session is opened again", async (cwd, manager) => {
+  for (const restarted of [true, false]) {
+    const before = restarted ? 0 : 1;
+    const pi = await realPi(cwd, manager);
+    const turn = await pi.turn();
+    await pi.finished();
+    await pi.quit();
+    await turn.running;
+    assert.equal(pi.copies(), before);
+    // A new process has the held entry only; a switch back in the same one still has the job.
+    if (restarted) jobs().clear();
+    const again = await realPi(cwd, manager);
+    await until(() => again.copies() === before + 1 && again.session.isIdle);
+    await again.prompt();
+    assert.equal(again.copies(), before + 1);
+    await again.quit();
+  }
+});
+
+for (const [kept, abort] of [
+  ["keeps", async (pi: Awaited<ReturnType<typeof realPi>>) => { await pi.session.abort(); }],
+  // As Esc in the TUI does.
+  ["drops", async (pi: Awaited<ReturnType<typeof realPi>>) => { pi.session.clearQueue(); await pi.session.abort(); }],
+] as const) {
+  for (const then of ["a turn", "a reload", "a quit"] as const) {
+    onRealPi(`an abort that ${kept} Pi's queue, then ${then}: the queued result arrives once`, async (cwd, manager) => {
+      const pi = await realPi(cwd, manager);
+      const turn = await pi.turn();
+      await pi.finished();
+      await abort(pi);
+      await turn.running;
+      assert.equal(pi.copies(), 0);
+      if (then === "a quit") {
+        await pi.quit();
+        jobs().clear();
+        return reopenedOnce(cwd, manager);
+      }
+      if (then === "a reload") await pi.session.reload();
+      await pi.prompt();
+      assert.equal(pi.copies(), 1);
+      await pi.prompt();
+      assert.equal(pi.copies(), 1);
+      await pi.quit();
+      jobs().clear();
+      await reopenedOnce(cwd, manager);
+    });
+  }
+}
+
+test("a result read back from the session and still queued is not sent again by a reload", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-queued-"));
+  try {
+    const session = SessionManager.inMemory(cwd), jobId = "bg-00000000-0000-4000-8000-000000000000";
+    const notice = { jobId, command: "true", cwd, logPath: join(cwd, "log"), status: "completed", output: "", outputTruncated: false, logTruncated: false, finishedAt: 1 };
+    session.appendCustomEntry("background-bash-held", { sessionId: session.getSessionId(), anchor: null, startedAt: 0, notifyOnCompletion: true, triggerOnCompletion: true, triggerTurn: true, content: "held", notice });
+    // Sent into a running turn: Pi queues it, and the session holds nothing yet.
+    const sent: unknown[] = [];
+    const ctx = sessionCtx(cwd, "unused", { sessionManager: session, isIdle: () => false });
+    for (let reload = 0; reload < 2; reload++) {
+      const { handlers } = load((message) => sent.push(message));
+      handlers.agent_start({}, ctx);
+      handlers.session_start({}, ctx);
+    }
+    assert.equal(sent.length, 1);
+  } finally {
+    jobs().clear();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+onRealPi("a result that finishes while the run is settling is not sent twice", async (cwd, manager) => {
+  let go: (() => Promise<void>) | undefined;
+  const pi = await realPi(cwd, manager, async () => { const run = go; go = undefined; await run?.(); });
+  go = () => pi.finished();
+  await pi.prompt();
+  await until(() => pi.copies() === 1 && pi.session.isIdle);
+  await pi.prompt();
+  assert.equal(pi.copies(), 1);
+  await pi.quit();
+});
+
+onRealPi("a queued result the user takes out of Pi's queue arrives when that run ends", async (cwd, manager) => {
+  const pi = await realPi(cwd, manager);
+  const turn = await pi.turn();
+  await pi.finished();
+  pi.session.clearQueue();
+  turn.release();
+  await turn.running;
+  await until(() => pi.copies() === 1 && pi.session.isIdle);
+  await pi.quit();
+});
+
+test("a result the session holds by the time it is left is not held again", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "bg-queued-"));
+  try {
+    const pi = onTree(cwd);
+    // Queued, as in a running turn, and entered before the session is left.
+    const queued: any[] = [];
+    const first = load((message) => queued.push(message), (type, data) => pi.session.appendCustomEntry(type, data));
+    const ctx = { ...pi.ctx, isIdle: () => false };
+    first.handlers.session_start({}, ctx);
+    first.handlers.agent_start({}, ctx);
+    const { details } = await first.tools["pi-background"].execute("t", { command: "true" }, undefined, undefined, ctx);
+    await until(() => queued.length === 1);
+    pi.session.appendCustomMessageEntry(queued[0].customType, queued[0].content, queued[0].display, queued[0].details);
+    const entries = pi.session.getEntries().length;
+    await first.handlers.session_shutdown({ reason: "quit" });
+    assert.equal(pi.session.getEntries().length, entries);
+    assert.equal(jobs().get(details.jobId).completionSent, true);
+  } finally {
+    jobs().clear();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+onRealPi("two results that finish while the run is settling arrive once each", async (cwd, manager) => {
+  let go: (() => Promise<void>) | undefined;
+  const pi = await realPi(cwd, manager, async () => { const run = go; go = undefined; await run?.(); });
+  go = async () => { await pi.finished(); await pi.finished(); };
+  await pi.prompt();
+  await until(() => pi.copies() >= 2 && pi.session.isIdle);
+  await pi.prompt();
+  assert.equal(pi.copies(), 2);
+  await pi.quit();
+});

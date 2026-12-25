@@ -34,6 +34,8 @@ A job's result belongs to the branch it was started on: the launch records the s
 
 A result that waits for its branch is announced once in a notification, and counted in the status line. `pi-background-list`, `pi-background-log` and `/bg` show it from any branch without delivering it. A `wakeAfter` reminder that falls due on another branch is dropped.
 
+A completion sent into a running turn waits in Pi's queue and counts as delivered once the session holds its message. When a quit drops the queue, it is delivered on reopening. When an abort or the user takes it out of the queue, it is sent again after the next run that ends without an abort. A queue that an abort keeps is Pi's: a `/tree` before the next run lets Pi enter the message on the branch that run is on.
+
 When the session is left (Pi exits, a switch or a fork), undelivered completions are written to the session as entries the model does not see, together with a notice for each job stopped by it; a reload writes the stop notices only. They are delivered when the session is resumed, on the branch each job was started on. A stop notice never starts a turn.
 
 ## Jobs screen

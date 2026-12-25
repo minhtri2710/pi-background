@@ -44,7 +44,7 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 	const state = getProcessState();
 
 	/** A finished job whose completion is still to be delivered. */
-	const owes = (job: Job) => job.announceOnFinish && job.completionReady && !job.completionSent && (job.notifyOnCompletion || job.triggerOnCompletion);
+	const owes = (job: Job) => job.announceOnFinish && job.completionReady && !job.completionSent && !job.sent && (job.notifyOnCompletion || job.triggerOnCompletion);
 	const offBranch = (job: Job) => session.ctx !== undefined && !onBranch(session.ctx.sessionManager, job.anchor);
 
 	const updateStatus = () => {
@@ -98,9 +98,35 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 			.filter(Boolean)
 			.join("\n");
 
+	/** The jobs whose completion the session holds, on any branch. */
+	const deliveredIds = (sessionManager: ExtensionContext["sessionManager"]) => {
+		const ids = new Set<string>();
+		for (const entry of sessionManager.getEntries()) {
+			if (entry.type !== "custom_message" || entry.customType !== JOB_MESSAGE_TYPE) continue;
+			const details = entry.details as { jobId: string; status: string } | undefined;
+			if (details && details.status !== "running") ids.add(details.jobId);
+		}
+		return ids;
+	};
+
+	/**
+	 * A completion is delivered once the session holds it: a send inside a run only queues it, and a quit drops the queue. A run
+	 * that `finished` without an abort took all that was queued for it, so what the session still lacks was dropped and is owed again.
+	 */
+	const confirm = (finished = false) => {
+		const sent = [...state.jobs.values()].filter((job) => job.sessionId === session.sessionId && job.sent);
+		if (sent.length === 0 || !session.ctx) return;
+		const delivered = deliveredIds(session.ctx.sessionManager);
+		for (const job of sent) {
+			if (delivered.has(job.id)) job.completionSent = true;
+			else if (!finished || job.sent !== "run") continue;
+			job.sent = undefined;
+		}
+	};
+
 	const sendCompletion = (job: Job) => {
 		if (state.runtime?.sessionId !== job.sessionId) return;
-		if (!job.announceOnFinish || !job.completionReady || job.completionSent) return;
+		if (!job.announceOnFinish || !job.completionReady || job.completionSent || job.sent) return;
 		if (!job.notifyOnCompletion && !job.triggerOnCompletion) {
 			job.completionSent = true;
 			return;
@@ -126,7 +152,9 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 				},
 				{ deliverAs: "steer", triggerTurn: job.held?.triggerTurn ?? job.triggerOnCompletion },
 			);
-			job.completionSent = true;
+			// Idle still, when Pi holds it back until its agent_settled handlers are done.
+			job.sent = session.ctx?.isIdle() === false ? "run" : "waiting";
+			confirm();
 			updateStatus();
 		} catch {
 			// A replacement runtime can pick up a completion queued during reload.
@@ -168,6 +196,7 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 
 	/** Delivers what this session's jobs still owe and its branch can take now. */
 	const flush = () => {
+		confirm();
 		for (const job of state.jobs.values()) {
 			if (job.sessionId !== session.sessionId) continue;
 			if (job.wakeDue) sendWake(job);
@@ -201,6 +230,8 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 
 	/** The session is being left and the job's record may not outlive the process: an undelivered completion goes into the session. */
 	const holdCompletion = (job: Job) => {
+		// Pi's queue goes with the session.
+		job.sent = undefined;
 		if (job.hidden || job.saved || job.status === "running" || !job.announceOnFinish || job.completionSent) return;
 		if (job.notifyOnCompletion || job.triggerOnCompletion) hold(job, job.triggerOnCompletion, completionText(job), noticeOf(job));
 	};
@@ -237,20 +268,17 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 		if (!session.ctx) return;
 		const { sessionManager } = session.ctx;
 		const held = new Map<string, HeldNotice>();
-		const delivered = new Set<string>();
 		for (const entry of sessionManager.getEntries()) {
 			if (entry.type === "custom" && entry.customType === JOB_HELD_TYPE) {
 				const data = readHeld(entry.data);
 				// A forked session keeps the entries of the one it came from.
 				if (data && data.sessionId === session.sessionId) held.set(data.notice.jobId, data);
-			} else if (entry.type === "custom_message" && entry.customType === JOB_MESSAGE_TYPE) {
-				const details = entry.details as { jobId: string; status: string } | undefined;
-				if (details && details.status !== "running") delivered.add(details.jobId);
 			}
 		}
+		const delivered = deliveredIds(sessionManager);
 		for (const [id, data] of held) {
 			const known = state.jobs.get(id);
-			if (delivered.has(id) || known?.completionSent || known?.status === "running") continue;
+			if (delivered.has(id) || known?.completionSent || known?.sent || known?.status === "running") continue;
 			const { jobId: _jobId, cwd, command, name, description, ...result } = data.notice;
 			const origin = { cwd, sessionManager: { getSessionId: () => data.sessionId, getSessionFile: () => undefined, getLeafId: () => data.anchor } };
 			state.jobs.set(id, {
@@ -551,5 +579,5 @@ export function createJobs(pi: ExtensionAPI, session: Session) {
 			.filter((job) => !job.hidden && job.sessionId === sessionId)
 			.sort((a, b) => Number(b.status === "running") - Number(a.status === "running") || b.startedAt - a.startedAt);
 
-	return { state, updateStatus, sendCompletion, sendWake, flush, stopPolling, holdCompletion, holdStopped, restoreHeld, cancel, shellSettings, refusal, createJob, openLog, launch, start, sessionJobs };
+	return { state, updateStatus, sendCompletion, sendWake, confirm, flush, stopPolling, holdCompletion, holdStopped, restoreHeld, cancel, shellSettings, refusal, createJob, openLog, launch, start, sessionJobs };
 }

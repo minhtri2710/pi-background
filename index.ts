@@ -12,7 +12,7 @@ import { registerJobUi } from "./job-ui.ts";
 export default function (pi: ExtensionAPI) {
 	const session: Session = { shuttingDown: false, inRun: false };
 	const jobs = createJobs(pi, session);
-	const { state, updateStatus, sendCompletion, sendWake, flush, stopPolling, holdCompletion, holdStopped, restoreHeld, cancel, start, sessionJobs } = jobs;
+	const { state, updateStatus, sendCompletion, sendWake, confirm, flush, stopPolling, holdCompletion, holdStopped, restoreHeld, cancel, start, sessionJobs } = jobs;
 
 	pi.registerTool({ ...TOOL_EXPOSURE,
 		name: TOOL_NAMES.start,
@@ -229,14 +229,16 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_start", () => {
 		session.inRun = true;
 	});
-	pi.on("agent_settled", () => {
+	pi.on("agent_settled", (event) => {
 		session.inRun = false;
+		confirm(!event.aborted);
 		flush();
 	});
 	pi.on("session_tree", flush);
 
 	pi.on("session_shutdown", async (event) => {
 		session.shuttingDown = true;
+		confirm();
 		const stopping: Promise<void>[] = [];
 		const finishing: Promise<void>[] = [];
 		for (const job of state.jobs.values()) {

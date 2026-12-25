@@ -127,6 +127,8 @@ export interface Job {
 	surviveReload: boolean;
 	completionSent: boolean;
 	completionReady: boolean;
+	/** The completion was sent and the session does not hold it yet: "run" when a run has it, "waiting" when Pi still holds it back. */
+	sent?: "waiting" | "run";
 	wakeTimer?: ReturnType<typeof setTimeout>;
 	/** One per stream: a multi-byte character cut at a chunk end is finished by the same stream, not by the other one. */
 	decoders: [TextDecoder, TextDecoder];
